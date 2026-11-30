@@ -1,0 +1,1619 @@
+// Renderer entry for QQ Broadcast (LiteLoaderQQNT v4)
+
+const api = window.qq_broadcast;
+const DAY_LABELS = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
+
+// --- 1. Quietly sync logged-in authData from main QQ window Vue store ---
+function findAuthDataInApp() {
+    try {
+        const direct = window.app?.__vue_app__?.config?.globalProperties?.$store?.state?.common_Auth?.authData;
+        if (direct && direct.uin) return direct;
+    } catch { /* fallback BFS */ }
+
+    try {
+        const root = window.app?.__vue_app__?.config?.globalProperties?.$store?.state;
+        if (!root || typeof root !== "object") return null;
+        const queue = [root];
+        const seen = new Set([root]);
+        let steps = 0;
+        while (queue.length && steps < 400) {
+            steps++;
+            const cur = queue.shift();
+            if (!cur || typeof cur !== "object") continue;
+            if (cur.authData && cur.authData.uin) return cur.authData;
+            for (const key of Object.keys(cur)) {
+                if (key.startsWith("__") || key === "dep") continue;
+                const val = cur[key];
+                if (val && typeof val === "object" && !seen.has(val)) {
+                    seen.add(val);
+                    queue.push(val);
+                }
+            }
+        }
+    } catch { /* ignore */ }
+    return null;
+}
+
+let _authSyncStarted = false;
+function trySyncMainWindowAuth() {
+    if (!api || _authSyncStarted) return;
+    if (!location.hash.includes("#/main") && !location.hash.includes("#/chat")) return;
+    _authSyncStarted = true;
+    let attempts = 0;
+    const timer = setInterval(() => {
+        attempts++;
+        const auth = findAuthDataInApp();
+        if (auth && auth.uin) {
+            clearInterval(timer);
+            api.reportAuth({
+                uid: String(auth.uid || ""),
+                uin: String(auth.uin || ""),
+                nickName: String(auth.nickName || auth.nick || ""),
+            }).catch(() => {});
+        } else if (attempts >= 45) {
+            clearInterval(timer);
+            _authSyncStarted = false;
+        }
+    }, 1000);
+}
+
+try {
+    if (location.pathname === "/renderer/index.html") {
+        trySyncMainWindowAuth();
+        if (window.navigation) {
+            navigation.addEventListener("navigatesuccess", () => trySyncMainWindowAuth());
+        }
+        window.addEventListener("hashchange", () => trySyncMainWindowAuth());
+    }
+} catch { /* ignore */ }
+
+// --- 2. Helper utilities for Settings UI ---
+function el(tag, attrs = {}, ...children) {
+    const node = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs || {})) {
+        if (v === undefined || v === null) continue;
+        if (k === "class") node.className = v;
+        else if (k === "style" && typeof v === "string") node.setAttribute("style", v);
+        else if (k.startsWith("on") && typeof v === "function") node.addEventListener(k.slice(2).toLowerCase(), v);
+        else if (k === "checked" || k === "disabled" || k === "selected" || k === "indeterminate") node[k] = Boolean(v);
+        else if (k === "value") node.value = v;
+        else node.setAttribute(k, String(v));
+    }
+    for (const ch of children.flat()) {
+        if (ch === undefined || ch === null || ch === false) continue;
+        node.appendChild(typeof ch === "string" || typeof ch === "number" ? document.createTextNode(String(ch)) : ch);
+    }
+    return node;
+}
+
+function contactKey(c) {
+    return `${c.kind}:${c.peer}`;
+}
+
+function avatarUrlFor(c) {
+    const peer = encodeURIComponent(String(c.peer || ""));
+    if (c.kind === "group") {
+        return `https://p.qlogo.cn/gh/${peer}/${peer}/100/`;
+    }
+    return `https://q1.qlogo.cn/g?b=qq&nk=${peer}&s=100`;
+}
+
+function createAvatarNode(c, small = false) {
+    const fallbackChar = (c.remark || c.nickname || c.name || c.peer || "?").trim().slice(0, 1).toUpperCase();
+    const wrap = el("span", { class: `qqb-avatar-wrap${small ? " sm" : ""}` });
+    const img = el("img", {
+        class: "qqb-avatar-img",
+        src: avatarUrlFor(c),
+        loading: "lazy",
+        referrerpolicy: "no-referrer",
+        alt: fallbackChar,
+        onError: () => {
+            img.remove();
+            wrap.textContent = fallbackChar;
+        },
+    });
+    wrap.appendChild(img);
+    return wrap;
+}
+
+function formatContactPrimaryAndOrig(c) {
+    const remark = String(c.remark || "").trim();
+    const nick = String(c.nickname || "").trim();
+    const fallback = String(c.name || c.peer || "").trim();
+    if (remark && nick && remark !== nick) {
+        return { primary: remark, orig: `(${nick})` };
+    }
+    return { primary: remark || nick || fallback, orig: "" };
+}
+
+function splitMessagesClient(text) {
+    return String(text || "")
+        .split(/^---[ \t]*\r?$/m)
+        .map((s) => s.trim())
+        .filter(Boolean);
+}
+
+function groupContactsByCategory(contacts, query, kindFilter = "all") {
+    const q = String(query || "").trim().toLowerCase();
+    const groups = new Map();
+    for (const c of contacts || []) {
+        if (kindFilter !== "all" && c.kind !== kindFilter) continue;
+        if (q) {
+            const hay = `${c.name} ${c.nickname} ${c.remark} ${c.peer} ${c.category}`.toLowerCase();
+            if (!hay.includes(q)) continue;
+        }
+        const cat = c.category || (c.kind === "group" ? "群聊" : "默认分组");
+        if (!groups.has(cat)) groups.set(cat, []);
+        groups.get(cat).push(c);
+    }
+    const entries = Array.from(groups.entries()).sort(([a], [b]) => {
+        if (a === "群聊" && b !== "群聊") return 1;
+        if (b === "群聊" && a !== "群聊") return -1;
+        return a.localeCompare(b, "zh-CN");
+    });
+    return entries;
+}
+
+/**
+ * Create an IME-safe search input whose DOM node is NOT destroyed while typing Chinese.
+ * Only invokes `onQueryChange(value)` when IME composition is inactive or finished.
+ */
+function createImeSearchInput({ placeholder, value, onQueryChange }) {
+    let composing = false;
+    const input = el("input", {
+        class: "qqb-input",
+        type: "text",
+        placeholder,
+        value: value || "",
+    });
+    input.addEventListener("compositionstart", () => {
+        composing = true;
+    });
+    input.addEventListener("compositionend", (e) => {
+        composing = false;
+        onQueryChange(e.target.value);
+    });
+    input.addEventListener("input", (e) => {
+        if (composing || e.isComposing) return;
+        onQueryChange(e.target.value);
+    });
+    return input;
+}
+
+// --- 3. Settings Page Entrypoint ---
+export const onSettingWindowCreated = async (view) => {
+    if (!api) {
+        view.innerHTML = `<div style="padding:16px;color:#e05252;">QQ 群发助手预加载脚本未就绪，请完全重启 QQ 后重试。</div>`;
+        return;
+    }
+
+    const pluginPath = LiteLoader?.plugins?.qq_broadcast?.path?.plugin?.replaceAll("\\", "/");
+    if (pluginPath && !document.head.querySelector(".qq-broadcast-css")) {
+        const link = document.createElement("link");
+        link.rel = "stylesheet";
+        link.className = "qq-broadcast-css";
+        link.href = `local:///${pluginPath}/src/renderer/style.css`;
+        document.head.appendChild(link);
+    }
+
+    const ui = {
+        tab: "compose", // compose | lists | tasks | history | settings
+        state: null,
+        notice: null,
+        loadingContacts: false,
+        // Compose tab state
+        search: "",
+        kindFilter: "all", // all | friend | group
+        expandedCats: new Set(["群聊"]),
+        selectedKeys: new Set(),
+        composeText: "",
+        selectedListId: "",
+        // Lists tab state
+        editingListId: null,
+        editingListName: "",
+        editingListMembers: [],
+        editingListRemoveKeys: new Set(),
+        editingListAddKeys: new Set(),
+        editingListSearch: "",
+        editingListKindFilter: "all",
+        // Tasks tab state
+        taskForm: null,
+        // Modal state
+        modal: null,
+    };
+
+    const root = el("div", { class: "qqb-root" });
+    view.innerHTML = "";
+    view.appendChild(root);
+
+    function setNotice(type, text) {
+        ui.notice = text ? { type, text } : null;
+        render();
+    }
+
+    async function reloadState() {
+        try {
+            ui.state = await api.getState();
+            render();
+        } catch (err) {
+            setNotice("err", err?.message || String(err));
+        }
+    }
+
+    const unsubState = api.onStateChanged(() => {
+        if (!root.isConnected) {
+            unsubState();
+            return;
+        }
+        reloadState();
+    });
+    const unsubAuth = api.onAuthUpdated(() => {
+        if (!root.isConnected) {
+            unsubAuth();
+            return;
+        }
+        reloadState();
+    });
+
+    async function handleRefreshContacts() {
+        ui.loadingContacts = true;
+        render();
+        try {
+            const res = await api.refreshContacts();
+            await reloadState();
+            setNotice("ok", `通讯录已同步：共 ${res.contacts.length} 个对象（好友 + 群聊）。`);
+        } catch (err) {
+            setNotice("err", `同步通讯录失败：${err?.message || err}`);
+        } finally {
+            ui.loadingContacts = false;
+            render();
+        }
+    }
+
+    async function handleImportLegacy() {
+        try {
+            const res = await api.importLegacy({});
+            await reloadState();
+            setNotice("ok", res.message);
+        } catch (err) {
+            setNotice("err", err?.message || String(err));
+        }
+    }
+
+    function enrichContact(m) {
+        const cached = (ui.state?.contacts || []).find((c) => contactKey(c) === contactKey(m));
+        if (!cached) return m;
+        return {
+            ...cached,
+            ...m,
+            uid: m.uid || cached.uid || "",
+            nickname: m.nickname || cached.nickname || "",
+            remark: m.remark || cached.remark || "",
+            category: m.category || cached.category || (m.kind === "group" ? "群聊" : "默认分组"),
+        };
+    }
+
+    function getSelectedMembers(keysSet) {
+        const byKey = new Map((ui.state?.contacts || []).map((c) => [contactKey(c), c]));
+        // Also merge from any saved list in case user loaded a list with members not yet in cache
+        for (const lst of ui.state?.lists || []) {
+            for (const m of lst.members || []) {
+                if (!byKey.has(contactKey(m))) byKey.set(contactKey(m), m);
+            }
+        }
+        const out = [];
+        for (const k of keysSet) {
+            const c = byKey.get(k);
+            if (c) {
+                out.push({
+                    kind: c.kind,
+                    peer: c.peer,
+                    uid: c.uid || "",
+                    name: c.name,
+                    nickname: c.nickname || "",
+                    remark: c.remark || "",
+                    category: c.category || (c.kind === "group" ? "群聊" : "默认分组"),
+                });
+            }
+        }
+        return out;
+    }
+
+    function renderContactTree(contacts, selectedSet, searchValue, kindFilter, expandedSet, onChange) {
+        const grouped = groupContactsByCategory(contacts, searchValue, kindFilter);
+        if (!grouped.length) {
+            return el(
+                "div",
+                { class: "qqb-tree" },
+                el("div", { class: "qqb-empty" }, contacts.length ? "没有匹配的联系人或群聊" : "暂无通讯录缓存，请先点右上角「刷新通讯录」")
+            );
+        }
+        const forceExpand = Boolean(searchValue && searchValue.trim()) || kindFilter === "group";
+        const tree = el("div", { class: "qqb-tree" });
+
+        for (const [catName, rows] of grouped) {
+            const selectedInCat = rows.filter((r) => selectedSet.has(contactKey(r))).length;
+            const allChecked = selectedInCat === rows.length && rows.length > 0;
+            const partial = selectedInCat > 0 && selectedInCat < rows.length;
+            const isOpen = forceExpand || expandedSet.has(catName);
+
+            const catCheckbox = el("input", {
+                type: "checkbox",
+                checked: allChecked,
+                indeterminate: partial,
+                onClick: (e) => {
+                    e.stopPropagation();
+                    if (allChecked) {
+                        for (const r of rows) selectedSet.delete(contactKey(r));
+                    } else {
+                        for (const r of rows) selectedSet.add(contactKey(r));
+                    }
+                    onChange();
+                },
+            });
+
+            const header = el(
+                "div",
+                {
+                    class: "qqb-cat-header",
+                    onClick: () => {
+                        if (expandedSet.has(catName)) expandedSet.delete(catName);
+                        else expandedSet.add(catName);
+                        onChange();
+                    },
+                },
+                el("span", { class: "qqb-cat-arrow" }, isOpen ? "▾" : "▸"),
+                catCheckbox,
+                el("span", {}, catName),
+                el("span", { class: "qqb-cat-count" }, `${selectedInCat}/${rows.length}`)
+            );
+            tree.appendChild(header);
+
+            if (isOpen) {
+                for (const c of rows) {
+                    const k = contactKey(c);
+                    const checked = selectedSet.has(k);
+                    const { primary, orig } = formatContactPrimaryAndOrig(c);
+                    const row = el(
+                        "label",
+                        { class: `qqb-contact-row${checked ? " is-selected" : ""}` },
+                        el("input", {
+                            type: "checkbox",
+                            checked,
+                            onChange: () => {
+                                if (selectedSet.has(k)) selectedSet.delete(k);
+                                else selectedSet.add(k);
+                                onChange();
+                            },
+                        }),
+                        createAvatarNode(c, false),
+                        el(
+                            "div",
+                            { class: "qqb-contact-meta" },
+                            el(
+                                "div",
+                                { class: "qqb-contact-line1" },
+                                el("span", { class: "qqb-contact-name", title: primary }, primary),
+                                orig ? el("span", { class: "qqb-contact-orig", title: orig }, orig) : null
+                            ),
+                            el(
+                                "div",
+                                { class: "qqb-contact-line2" },
+                                el("span", {}, c.kind === "group" ? "群号" : "QQ"),
+                                el("span", { class: "qqb-contact-peer" }, c.peer)
+                            )
+                        )
+                    );
+                    tree.appendChild(row);
+                }
+            }
+        }
+        return tree;
+    }
+
+    // --- Tab 1: Compose & Send (with IME-safe persistent search & live partial updates) ---
+    function renderComposeTab() {
+        const s = ui.state;
+        const contacts = s?.contacts || [];
+        const lists = s?.lists || [];
+        const settings = s?.settings || { minDelaySec: 3, maxDelaySec: 7 };
+        const friendCnt = contacts.filter((c) => c.kind === "friend").length;
+        const groupCnt = contacts.filter((c) => c.kind === "group").length;
+
+        const leftTitleEl = el("span", {}, `选择接收对象（已选 ${ui.selectedKeys.size}）`);
+        const treeHost = el("div", {});
+        const selectedChipsHost = el("div", {});
+        const composeStatsEl = el("div", { class: "qqb-muted" });
+
+        function updateComposeStats() {
+            const parsedMsgs = splitMessagesClient(ui.composeText);
+            composeStatsEl.textContent = `当前消息段数：${parsedMsgs.length} 条；预计总发送：${ui.selectedKeys.size * parsedMsgs.length} 条；安全随机间隔：${settings.minDelaySec} ~ ${settings.maxDelaySec} 秒/条（支持小数，可在「防风控与导入」调整）`;
+        }
+
+        function refreshComposeSelectionUI() {
+            leftTitleEl.textContent = `选择接收对象（已选 ${ui.selectedKeys.size}）`;
+            treeHost.innerHTML = "";
+            treeHost.appendChild(
+                renderContactTree(contacts, ui.selectedKeys, ui.search, ui.kindFilter, ui.expandedCats, refreshComposeSelectionUI)
+            );
+            selectedChipsHost.innerHTML = "";
+            const chosen = getSelectedMembers(ui.selectedKeys);
+            if (chosen.length) {
+                selectedChipsHost.appendChild(
+                    el(
+                        "div",
+                        { class: "qqb-selected-chips" },
+                        ...chosen.map((c) => {
+                            const { primary } = formatContactPrimaryAndOrig(c);
+                            return el(
+                                "span",
+                                { class: "qqb-chip", title: `${primary} (${c.peer})` },
+                                createAvatarNode(c, true),
+                                el("span", { class: "qqb-chip-name" }, primary),
+                                el(
+                                    "button",
+                                    {
+                                        class: "qqb-chip-x",
+                                        type: "button",
+                                        onClick: () => {
+                                            ui.selectedKeys.delete(contactKey(c));
+                                            refreshComposeSelectionUI();
+                                        },
+                                    },
+                                    "×"
+                                )
+                            );
+                        })
+                    )
+                );
+            }
+            updateComposeStats();
+        }
+
+        const filterBar = el(
+            "div",
+            { class: "qqb-filter-bar" },
+            ...[
+                ["all", `全部 (${contacts.length})`],
+                ["friend", `好友 (${friendCnt})`],
+                ["group", `群聊 (${groupCnt})`],
+            ].map(([val, label]) =>
+                el(
+                    "button",
+                    {
+                        class: `qqb-filter-btn${ui.kindFilter === val ? " active" : ""}`,
+                        type: "button",
+                        onClick: (e) => {
+                            ui.kindFilter = val;
+                            for (const btn of filterBar.children) btn.classList.remove("active");
+                            e.currentTarget.classList.add("active");
+                            refreshComposeSelectionUI();
+                        },
+                    },
+                    label
+                )
+            )
+        );
+
+        const searchInput = createImeSearchInput({
+            placeholder: "搜索备注、原QQ昵称、群名或号码（支持中文输入法）...",
+            value: ui.search,
+            onQueryChange: (val) => {
+                ui.search = val;
+                refreshComposeSelectionUI();
+            },
+        });
+
+        const leftCard = el(
+            "div",
+            { class: "qqb-card" },
+            el(
+                "div",
+                { class: "qqb-card-header" },
+                leftTitleEl,
+                el(
+                    "div",
+                    { class: "qqb-row" },
+                    el(
+                        "button",
+                        {
+                            class: "qqb-btn sm",
+                            onClick: () => {
+                                ui.selectedKeys.clear();
+                                ui.selectedListId = "";
+                                render();
+                            },
+                        },
+                        "清空勾选"
+                    )
+                )
+            ),
+            el(
+                "div",
+                { class: "qqb-row" },
+                el(
+                    "select",
+                    {
+                        class: "qqb-select",
+                        style: "flex:1",
+                        value: ui.selectedListId,
+                        onChange: (e) => {
+                            ui.selectedListId = e.target.value;
+                            const found = lists.find((l) => String(l.id) === ui.selectedListId);
+                            if (found) {
+                                ui.selectedKeys.clear();
+                                for (const m of found.members || []) {
+                                    ui.selectedKeys.add(contactKey(m));
+                                }
+                            }
+                            refreshComposeSelectionUI();
+                        },
+                    },
+                    el("option", { value: "" }, "-- 从已保存的收件名单加载 --"),
+                    ...lists.map((l) =>
+                        el(
+                            "option",
+                            { value: String(l.id), selected: String(l.id) === ui.selectedListId },
+                            `${l.name}（${(l.members || []).length} 个对象）`
+                        )
+                    )
+                ),
+                el(
+                    "button",
+                    {
+                        class: "qqb-btn sm",
+                        onClick: () => openSaveNewListModal(),
+                    },
+                    "保存为新名单"
+                )
+            ),
+            filterBar,
+            searchInput,
+            treeHost
+        );
+
+        const activeRun = s?.scheduler?.activeRun;
+        const msgTextarea = el("textarea", {
+            class: "qqb-textarea",
+            placeholder: "输入要发送的文字。\n\n如需按顺序连发多条消息，请在两条之间单独写一行 ---",
+            value: ui.composeText,
+            onInput: (e) => {
+                ui.composeText = e.target.value;
+                updateComposeStats();
+            },
+        });
+
+        const rightCard = el(
+            "div",
+            { class: "qqb-card" },
+            el(
+                "div",
+                { class: "qqb-card-header" },
+                el("span", {}, "消息正文（仅发送纯文本）"),
+                el(
+                    "button",
+                    {
+                        class: "qqb-btn sm",
+                        onClick: () => {
+                            ui.composeText = ui.composeText ? ui.composeText.replace(/\s*$/, "\n---\n") : "\n---\n";
+                            msgTextarea.value = ui.composeText;
+                            msgTextarea.focus();
+                            updateComposeStats();
+                        },
+                    },
+                    "插入分隔线 ---"
+                )
+            ),
+            selectedChipsHost,
+            msgTextarea,
+            composeStatsEl,
+            el(
+                "div",
+                { class: "qqb-row", style: "justify-content:flex-end;margin-top:auto" },
+                activeRun
+                    ? el(
+                          "button",
+                          {
+                              class: "qqb-btn danger",
+                              onClick: async () => {
+                                  await api.stopRun({ runId: activeRun.runId });
+                                  setNotice("ok", `已停止批次 #${activeRun.runId}。`);
+                              },
+                          },
+                          `停止当前发送（批次 #${activeRun.runId}）`
+                      )
+                    : null,
+                el(
+                    "button",
+                    {
+                        class: "qqb-btn primary",
+                        disabled: !s?.auth?.uin,
+                        onClick: () => openConfirmSendModal(),
+                    },
+                    "立即群发"
+                )
+            )
+        );
+
+        refreshComposeSelectionUI();
+        return el("div", { class: "qqb-grid-2" }, leftCard, rightCard);
+    }
+
+    function openSaveNewListModal() {
+        const members = getSelectedMembers(ui.selectedKeys);
+        if (!members.length) {
+            setNotice("err", "请先在左侧勾选至少一个好友或群。");
+            return;
+        }
+        let nameVal = "";
+        const input = el("input", {
+            class: "qqb-input",
+            placeholder: "输入名单名称，例如：工作群、重要通知",
+            onInput: (e) => {
+                nameVal = e.target.value;
+            },
+        });
+        ui.modal = {
+            title: `保存新名单（共 ${members.length} 个对象）`,
+            bodyEl: el("div", {}, input),
+            actions: [
+                el("button", { class: "qqb-btn", onClick: () => { ui.modal = null; render(); } }, "取消"),
+                el(
+                    "button",
+                    {
+                        class: "qqb-btn primary",
+                        onClick: async () => {
+                            try {
+                                const saved = await api.saveList({ name: nameVal, members });
+                                ui.modal = null;
+                                ui.selectedListId = String(saved.id);
+                                await reloadState();
+                                setNotice("ok", `已保存名单「${saved.name}」（${saved.members.length} 个对象）。`);
+                            } catch (err) {
+                                setNotice("err", err?.message || String(err));
+                            }
+                        },
+                    },
+                    "保存"
+                ),
+            ],
+        };
+        render();
+        setTimeout(() => input.focus(), 20);
+    }
+
+    function openConfirmSendModal() {
+        const s = ui.state;
+        const lists = s?.lists || [];
+        const selectedList = lists.find((l) => String(l.id) === ui.selectedListId);
+        const members = getSelectedMembers(ui.selectedKeys);
+        const messages = splitMessagesClient(ui.composeText);
+        if (!members.length) return setNotice("err", "请先勾选至少一个接收对象。");
+        if (!messages.length) return setNotice("err", "请先填写消息正文。");
+
+        const total = members.length * messages.length;
+        const minSec = Number(s.settings.minDelaySec) || 0;
+        const maxSec = Number(s.settings.maxDelaySec) || minSec;
+        const avgSec = ((minSec + maxSec) / 2) * Math.max(0, total - 1);
+        const avgDisplay = avgSec < 10 ? avgSec.toFixed(1) : String(Math.ceil(avgSec));
+
+        ui.modal = {
+            title: "确认立即群发",
+            bodyEl: el(
+                "div",
+                { class: "qqb-card", style: "gap:6px" },
+                el("div", {}, `发送账号：${s.auth.uin}${s.auth.nickName ? `（${s.auth.nickName}）` : ""}`),
+                el("div", {}, `接收对象：${members.length} 个（${selectedList ? `基于名单「${selectedList.name}」` : "自定义勾选"}）`),
+                el("div", {}, `每人消息数：${messages.length} 条，总计 ${total} 条`),
+                el("div", { class: "qqb-muted" }, `安全间隔：每条随机停顿 ${minSec} ~ ${maxSec} 秒，预计耗时约 ${avgDisplay} 秒`),
+                el("div", { class: "qqb-muted" }, `首条预览：${messages[0].slice(0, 100)}`)
+            ),
+            actions: [
+                el("button", { class: "qqb-btn", onClick: () => { ui.modal = null; render(); } }, "取消"),
+                el(
+                    "button",
+                    {
+                        class: "qqb-btn primary",
+                        onClick: async () => {
+                            try {
+                                const title = selectedList ? `群发 · ${selectedList.name}` : "手动群发";
+                                const run = await api.startBroadcast({ title, members, rawText: ui.composeText });
+                                ui.modal = null;
+                                ui.tab = "history";
+                                await reloadState();
+                                setNotice("ok", `已启动群发批次 #${run.id}（共 ${run.items.length} 条），正在后台按安全间隔发送。`);
+                            } catch (err) {
+                                setNotice("err", err?.message || String(err));
+                            }
+                        },
+                    },
+                    "确认发送"
+                ),
+            ],
+        };
+        render();
+    }
+
+    // --- Tab 2: Recipient Lists (with QQ avatars, remarks/nicks & IME-safe search) ---
+    function renderListsTab() {
+        const lists = ui.state?.lists || [];
+        const contacts = ui.state?.contacts || [];
+
+        if (ui.editingListId !== null) {
+            const addTreeHost = el("div", {});
+            const addBtn = el(
+                "button",
+                {
+                    class: "qqb-btn sm primary",
+                    disabled: ui.editingListAddKeys.size === 0,
+                    onClick: () => {
+                        const existed = new Set(ui.editingListMembers.map(contactKey));
+                        for (const m of getSelectedMembers(ui.editingListAddKeys)) {
+                            if (!existed.has(contactKey(m))) {
+                                ui.editingListMembers.push(m);
+                                existed.add(contactKey(m));
+                            }
+                        }
+                        ui.editingListAddKeys.clear();
+                        render();
+                    },
+                },
+                `加入勾选（${ui.editingListAddKeys.size}）`
+            );
+
+            function refreshEditAddTree() {
+                addBtn.textContent = `加入勾选（${ui.editingListAddKeys.size}）`;
+                addBtn.disabled = ui.editingListAddKeys.size === 0;
+                addTreeHost.innerHTML = "";
+                addTreeHost.appendChild(
+                    renderContactTree(
+                        contacts,
+                        ui.editingListAddKeys,
+                        ui.editingListSearch,
+                        ui.editingListKindFilter,
+                        ui.expandedCats,
+                        refreshEditAddTree
+                    )
+                );
+            }
+
+            const editSearchInput = createImeSearchInput({
+                placeholder: "搜索要添加的好友或群（支持中文输入法）...",
+                value: ui.editingListSearch,
+                onQueryChange: (val) => {
+                    ui.editingListSearch = val;
+                    refreshEditAddTree();
+                },
+            });
+
+            const editFilterBar = el(
+                "div",
+                { class: "qqb-filter-bar" },
+                ...[
+                    ["all", "全部"],
+                    ["friend", "好友"],
+                    ["group", "群聊"],
+                ].map(([val, label]) =>
+                    el(
+                        "button",
+                        {
+                            class: `qqb-filter-btn${ui.editingListKindFilter === val ? " active" : ""}`,
+                            type: "button",
+                            onClick: (e) => {
+                                ui.editingListKindFilter = val;
+                                for (const btn of editFilterBar.children) btn.classList.remove("active");
+                                e.currentTarget.classList.add("active");
+                                refreshEditAddTree();
+                            },
+                        },
+                        label
+                    )
+                )
+            );
+
+            const memberListEl = el(
+                "div",
+                { class: "qqb-tree" },
+                ui.editingListMembers.length
+                    ? ui.editingListMembers.map((rawM) => {
+                          const m = enrichContact(rawM);
+                          const k = contactKey(m);
+                          const { primary, orig } = formatContactPrimaryAndOrig(m);
+                          const checked = ui.editingListRemoveKeys.has(k);
+                          return el(
+                              "label",
+                              { class: `qqb-contact-row${checked ? " is-selected" : ""}`, style: "padding-left:10px" },
+                              el("input", {
+                                  type: "checkbox",
+                                  checked,
+                                  onChange: () => {
+                                      if (ui.editingListRemoveKeys.has(k)) ui.editingListRemoveKeys.delete(k);
+                                      else ui.editingListRemoveKeys.add(k);
+                                      render();
+                                  },
+                              }),
+                              createAvatarNode(m, false),
+                              el(
+                                  "div",
+                                  { class: "qqb-contact-meta" },
+                                  el(
+                                      "div",
+                                      { class: "qqb-contact-line1" },
+                                      el("span", { class: "qqb-contact-name" }, primary),
+                                      orig ? el("span", { class: "qqb-contact-orig" }, orig) : null
+                                  ),
+                                  el(
+                                      "div",
+                                      { class: "qqb-contact-line2" },
+                                      el("span", { class: "qqb-pill" }, m.kind === "group" ? "群聊" : m.category || "好友"),
+                                      el("span", { class: "qqb-contact-peer" }, m.peer)
+                                  )
+                              )
+                          );
+                      })
+                    : el("div", { class: "qqb-empty" }, "该名单当前为空")
+            );
+
+            refreshEditAddTree();
+            return el(
+                "div",
+                { class: "qqb-card" },
+                el(
+                    "div",
+                    { class: "qqb-row", style: "justify-content:space-between" },
+                    el("input", {
+                        class: "qqb-input",
+                        style: "max-width:300px",
+                        value: ui.editingListName,
+                        onInput: (e) => {
+                            ui.editingListName = e.target.value;
+                        },
+                    }),
+                    el(
+                        "div",
+                        { class: "qqb-row" },
+                        el("button", { class: "qqb-btn", onClick: () => { ui.editingListId = null; render(); } }, "取消"),
+                        el(
+                            "button",
+                            {
+                                class: "qqb-btn primary",
+                                onClick: async () => {
+                                    try {
+                                        await api.saveList({
+                                            listId: ui.editingListId,
+                                            name: ui.editingListName,
+                                            members: ui.editingListMembers,
+                                        });
+                                        ui.editingListId = null;
+                                        await reloadState();
+                                        setNotice("ok", "名单修改已保存。");
+                                    } catch (err) {
+                                        setNotice("err", err?.message || String(err));
+                                    }
+                                },
+                            },
+                            "保存修改"
+                        )
+                    )
+                ),
+                el(
+                    "div",
+                    { class: "qqb-grid-2" },
+                    el(
+                        "div",
+                        { class: "qqb-card" },
+                        el(
+                            "div",
+                            { class: "qqb-card-header" },
+                            el("span", {}, `当前成员（${ui.editingListMembers.length}）`),
+                            el(
+                                "button",
+                                {
+                                    class: "qqb-btn sm danger",
+                                    disabled: ui.editingListRemoveKeys.size === 0,
+                                    onClick: () => {
+                                        ui.editingListMembers = ui.editingListMembers.filter(
+                                            (m) => !ui.editingListRemoveKeys.has(contactKey(m))
+                                        );
+                                        ui.editingListRemoveKeys.clear();
+                                        render();
+                                    },
+                                },
+                                `移出勾选（${ui.editingListRemoveKeys.size}）`
+                            )
+                        ),
+                        memberListEl
+                    ),
+                    el(
+                        "div",
+                        { class: "qqb-card" },
+                        el("div", { class: "qqb-card-header" }, el("span", {}, "从通讯录添加"), addBtn),
+                        editFilterBar,
+                        editSearchInput,
+                        addTreeHost
+                    )
+                )
+            );
+        }
+
+        if (!lists.length) {
+            return el(
+                "div",
+                { class: "qqb-card" },
+                el("div", { class: "qqb-empty" }, "暂无已保存名单。你可以在「群发消息」中勾选后点「保存为新名单」，或在「防风控与导入」从原软件一键导入。")
+            );
+        }
+
+        const tasks = ui.state?.tasks || [];
+        return el(
+            "div",
+            { class: "qqb-card" },
+            ...lists.map((lst) => {
+                const linkedCount = tasks.filter((t) => t.listId === lst.id).length;
+                return el(
+                    "div",
+                    { class: "qqb-list-item" },
+                    el(
+                        "div",
+                        {},
+                        el("div", { style: "font-weight:600" }, lst.name),
+                        el("div", { class: "qqb-muted" }, `共 ${(lst.members || []).length} 个对象${linkedCount ? ` · 关联 ${linkedCount} 个定时任务` : ""}`)
+                    ),
+                    el(
+                        "div",
+                        { class: "qqb-row" },
+                        el(
+                            "button",
+                            {
+                                class: "qqb-btn sm",
+                                onClick: () => {
+                                    ui.editingListId = lst.id;
+                                    ui.editingListName = lst.name;
+                                    ui.editingListMembers = (lst.members || []).map((m) => ({ ...m }));
+                                    ui.editingListRemoveKeys = new Set();
+                                    ui.editingListAddKeys = new Set();
+                                    ui.editingListSearch = "";
+                                    ui.editingListKindFilter = "all";
+                                    render();
+                                },
+                            },
+                            "查看 / 编辑"
+                        ),
+                        el(
+                            "button",
+                            {
+                                class: "qqb-btn sm danger",
+                                onClick: () => {
+                                    ui.modal = {
+                                        title: `删除名单「${lst.name}」`,
+                                        bodyEl: el(
+                                            "div",
+                                            {},
+                                            linkedCount
+                                                ? `确定删除整份名单吗？将一并删除关联的 ${linkedCount} 个定时任务（不影响 QQ 实际好友/群）。`
+                                                : "确定删除整份名单吗？（仅删除插件本地记录，不影响 QQ 实际好友/群）"
+                                        ),
+                                        actions: [
+                                            el("button", { class: "qqb-btn", onClick: () => { ui.modal = null; render(); } }, "取消"),
+                                            el(
+                                                "button",
+                                                {
+                                                    class: "qqb-btn danger",
+                                                    onClick: async () => {
+                                                        await api.removeList({ listId: lst.id, deleteTasks: true });
+                                                        ui.modal = null;
+                                                        await reloadState();
+                                                        setNotice("ok", `已删除名单「${lst.name}」。`);
+                                                    },
+                                                },
+                                                "确认删除"
+                                            ),
+                                        ],
+                                    };
+                                    render();
+                                },
+                            },
+                            "删除"
+                        )
+                    )
+                );
+            })
+        );
+    }
+
+    // --- Tab 3: Scheduled Tasks ---
+    function openTaskForm(existing = null) {
+        const lists = ui.state?.lists || [];
+        if (!lists.length) {
+            setNotice("err", "请先保存至少一份收件名单，再创建定时任务。");
+            return;
+        }
+        ui.taskForm = existing
+            ? {
+                  taskId: existing.id,
+                  listId: String(existing.listId),
+                  mode: existing.endClock ? "window" : "fixed",
+                  clock: existing.clock,
+                  endClock: existing.endClock || "10:00",
+                  days: new Set(existing.days || []),
+                  text: (existing.messages || []).join("\n---\n"),
+                  enabled: existing.enabled,
+              }
+            : {
+                  taskId: null,
+                  listId: String(lists[0].id),
+                  mode: "window",
+                  clock: "09:00",
+                  endClock: "10:00",
+                  days: new Set([0, 1, 2, 3, 4]),
+                  text: "",
+                  enabled: true,
+              };
+        render();
+    }
+
+    function renderTasksTab() {
+        const tasks = ui.state?.tasks || [];
+        const lists = ui.state?.lists || [];
+
+        if (ui.taskForm) {
+            const f = ui.taskForm;
+            return el(
+                "div",
+                { class: "qqb-card" },
+                el("div", { class: "qqb-card-header" }, el("span", {}, f.taskId ? "编辑定时任务" : "新增定时任务")),
+                el(
+                    "div",
+                    { class: "qqb-row" },
+                    el("span", { style: "min-width:72px" }, "收件名单："),
+                    el(
+                        "select",
+                        {
+                            class: "qqb-select",
+                            style: "max-width:300px",
+                            value: f.listId,
+                            onChange: (e) => {
+                                f.listId = e.target.value;
+                            },
+                        },
+                        ...lists.map((l) =>
+                            el("option", { value: String(l.id), selected: String(l.id) === f.listId }, `${l.name}（${(l.members || []).length}）`)
+                        )
+                    )
+                ),
+                el(
+                    "div",
+                    { class: "qqb-row" },
+                    el("span", { style: "min-width:72px" }, "触发方式："),
+                    el(
+                        "label",
+                        { class: "qqb-row", style: "cursor:pointer" },
+                        el("input", {
+                            type: "radio",
+                            name: "qqb-tmode",
+                            checked: f.mode === "fixed",
+                            onChange: () => {
+                                f.mode = "fixed";
+                                render();
+                            },
+                        }),
+                        "固定时间"
+                    ),
+                    el(
+                        "label",
+                        { class: "qqb-row", style: "cursor:pointer;margin-left:10px" },
+                        el("input", {
+                            type: "radio",
+                            name: "qqb-tmode",
+                            checked: f.mode === "window",
+                            onChange: () => {
+                                f.mode = "window";
+                                render();
+                            },
+                        }),
+                        "时间段内随机一次（推荐，避免每天卡整点）"
+                    )
+                ),
+                el(
+                    "div",
+                    { class: "qqb-row" },
+                    el("span", { style: "min-width:72px" }, f.mode === "window" ? "时间区间：" : "发送时间："),
+                    el("input", {
+                        class: "qqb-input",
+                        style: "width:105px",
+                        placeholder: "09:00",
+                        value: f.clock,
+                        onInput: (e) => {
+                            f.clock = e.target.value;
+                        },
+                    }),
+                    f.mode === "window" ? el("span", {}, "至") : null,
+                    f.mode === "window"
+                        ? el("input", {
+                              class: "qqb-input",
+                              style: "width:105px",
+                              placeholder: "10:00",
+                              value: f.endClock,
+                              onInput: (e) => {
+                                  f.endClock = e.target.value;
+                              },
+                          })
+                        : null,
+                    el("span", { class: "qqb-muted" }, "24小时制 HH:MM（结束早于开始表示跨午夜）")
+                ),
+                el(
+                    "div",
+                    { class: "qqb-row" },
+                    el("span", { style: "min-width:72px" }, "重复星期："),
+                    el(
+                        "div",
+                        { class: "qqb-days" },
+                        ...DAY_LABELS.map((label, idx) =>
+                            el(
+                                "span",
+                                {
+                                    class: `qqb-day-chip${f.days.has(idx) ? " selected" : ""}`,
+                                    onClick: () => {
+                                        if (f.days.has(idx)) f.days.delete(idx);
+                                        else f.days.add(idx);
+                                        render();
+                                    },
+                                },
+                                label
+                            )
+                        )
+                    )
+                ),
+                el("div", {}, "定时消息（多条用单独一行 --- 分隔）："),
+                el("textarea", {
+                    class: "qqb-textarea",
+                    value: f.text,
+                    onInput: (e) => {
+                        f.text = e.target.value;
+                    },
+                }),
+                el(
+                    "div",
+                    { class: "qqb-row", style: "justify-content:flex-end" },
+                    el("button", { class: "qqb-btn", onClick: () => { ui.taskForm = null; render(); } }, "取消"),
+                    el(
+                        "button",
+                        {
+                            class: "qqb-btn primary",
+                            onClick: async () => {
+                                try {
+                                    await api.saveTask({
+                                        taskId: f.taskId,
+                                        listId: Number(f.listId),
+                                        clock: f.clock.trim(),
+                                        endClock: f.mode === "window" ? f.endClock.trim() : null,
+                                        days: Array.from(f.days),
+                                        messages: splitMessagesClient(f.text),
+                                        enabled: f.enabled,
+                                    });
+                                    ui.taskForm = null;
+                                    await reloadState();
+                                    setNotice("ok", "定时任务已保存，只要 QQ 保持开启即会在后台自动执行。");
+                                } catch (err) {
+                                    setNotice("err", err?.message || String(err));
+                                }
+                            },
+                        },
+                        "保存任务"
+                    )
+                )
+            );
+        }
+
+        return el(
+            "div",
+            { class: "qqb-card" },
+            el(
+                "div",
+                { class: "qqb-card-header" },
+                el("span", {}, `定时任务（共 ${tasks.length} 个，关闭本设置页仍会在 QQ 主进程后台持续运行）`),
+                el("button", { class: "qqb-btn primary sm", onClick: () => openTaskForm(null) }, "+ 新增定时任务")
+            ),
+            tasks.length
+                ? tasks.map((t) =>
+                      el(
+                          "div",
+                          { class: "qqb-list-item" },
+                          el(
+                              "div",
+                              { style: "flex:1;min-width:0" },
+                              el(
+                                  "div",
+                                  { class: "qqb-row" },
+                                  el("span", { class: `qqb-pill ${t.enabled ? "ok" : ""}` }, t.enabled ? "已启用" : "已暂停"),
+                                  el("strong", {}, t.endClock ? `${t.clock} ~ ${t.endClock} 随机一次` : `固定 ${t.clock}`),
+                                  el("span", {}, `→ ${t.listName}（${t.memberCount}人）`)
+                              ),
+                              el(
+                                  "div",
+                                  { class: "qqb-muted", style: "margin-top:4px" },
+                                  `重复：${(t.days || []).map((d) => DAY_LABELS[d]).join("、")}${t.nextTriggerDisplay ? ` · 本日计划触发：${t.nextTriggerDisplay}` : ""}`
+                              ),
+                              el(
+                                  "div",
+                                  { class: "qqb-muted", style: "margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" },
+                                  `内容（${(t.messages || []).length}条）：${(t.messages?.[0] || "").slice(0, 80)}`
+                              )
+                          ),
+                          el(
+                              "div",
+                              { class: "qqb-row" },
+                              el(
+                                  "button",
+                                  {
+                                      class: "qqb-btn sm",
+                                      onClick: async () => {
+                                          await api.toggleTask({ taskId: t.id });
+                                          await reloadState();
+                                      },
+                                  },
+                                  t.enabled ? "暂停" : "启用"
+                              ),
+                              el("button", { class: "qqb-btn sm", onClick: () => openTaskForm(t) }, "编辑"),
+                              el(
+                                  "button",
+                                  {
+                                      class: "qqb-btn sm danger",
+                                      onClick: async () => {
+                                          await api.deleteTask({ taskId: t.id });
+                                          await reloadState();
+                                          setNotice("ok", "已删除定时任务。");
+                                      },
+                                  },
+                                  "删除"
+                              )
+                          )
+                      )
+                  )
+                : el("div", { class: "qqb-empty" }, "暂无定时任务。")
+        );
+    }
+
+    // --- Tab 4: History ---
+    async function openRunDetailsModal(runId) {
+        const run = await api.getRunDetails({ runId });
+        if (!run) return;
+        const rows = (run.items || []).map((i) =>
+            el(
+                "tr",
+                {},
+                el("td", {}, `${i.name} (${i.peer})`),
+                el("td", {}, `第 ${i.seq + 1} 条`),
+                el(
+                    "td",
+                    {},
+                    el(
+                        "span",
+                        {
+                            class: `qqb-pill ${
+                                i.state === "已受理" ? "ok" : i.state === "失败" ? "fail" : i.state === "结果未知" ? "warn" : ""
+                            }`,
+                        },
+                        i.state
+                    )
+                ),
+                el("td", { class: "qqb-muted" }, i.detail || "-")
+            )
+        );
+        ui.modal = {
+            title: `批次 #${run.id} · ${run.title}（${run.created}）`,
+            bodyEl: el(
+                "table",
+                { class: "qqb-table" },
+                el("thead", {}, el("tr", {}, el("th", {}, "对象"), el("th", {}, "条次"), el("th", {}, "状态"), el("th", {}, "详情"))),
+                el("tbody", {}, ...rows)
+            ),
+            actions: [el("button", { class: "qqb-btn primary", onClick: () => { ui.modal = null; render(); } }, "关闭")],
+        };
+        render();
+    }
+
+    function renderHistoryTab() {
+        const history = ui.state?.history || [];
+        return el(
+            "div",
+            { class: "qqb-card" },
+            el(
+                "div",
+                { class: "qqb-card-header" },
+                el("span", {}, `发送记录（最近 ${history.length} 批）`),
+                el(
+                    "button",
+                    {
+                        class: "qqb-btn sm",
+                        disabled: !history.length,
+                        onClick: async () => {
+                            await api.clearHistory();
+                            await reloadState();
+                            setNotice("ok", "已清理已完成的历史记录。");
+                        },
+                    },
+                    "清空已完成记录"
+                )
+            ),
+            history.length
+                ? el(
+                      "table",
+                      { class: "qqb-table" },
+                      el(
+                          "thead",
+                          {},
+                          el("tr", {}, el("th", {}, "批次"), el("th", {}, "时间"), el("th", {}, "进度与结果"), el("th", {}, "操作"))
+                      ),
+                      el(
+                          "tbody",
+                          {},
+                          ...history.map((h) =>
+                              el(
+                                  "tr",
+                                  {},
+                                  el("td", {}, el("div", { style: "font-weight:600" }, `#${h.id} ${h.title}`), el("div", { class: "qqb-muted" }, h.messagesPreview)),
+                                  el("td", { class: "qqb-muted" }, h.created),
+                                  el(
+                                      "td",
+                                      {},
+                                      el(
+                                          "div",
+                                          { class: "qqb-row" },
+                                          el("span", { class: "qqb-pill ok" }, `受理 ${h.accepted}/${h.total}`),
+                                          h.failed ? el("span", { class: "qqb-pill fail" }, `失败 ${h.failed}`) : null,
+                                          h.uncertain ? el("span", { class: "qqb-pill warn" }, `未知 ${h.uncertain}`) : null,
+                                          h.skipped ? el("span", { class: "qqb-pill" }, `跳过 ${h.skipped}`) : null,
+                                          h.pending ? el("span", { class: "qqb-pill warn" }, `待发 ${h.pending}`) : null
+                                      )
+                                  ),
+                                  el(
+                                      "td",
+                                      {},
+                                      el(
+                                          "div",
+                                          { class: "qqb-row" },
+                                          el("button", { class: "qqb-btn sm", onClick: () => openRunDetailsModal(h.id) }, "查看明细"),
+                                          h.pending
+                                              ? el(
+                                                    "button",
+                                                    {
+                                                        class: "qqb-btn sm danger",
+                                                        onClick: async () => {
+                                                            await api.stopRun({ runId: h.id });
+                                                            await reloadState();
+                                                        },
+                                                    },
+                                                    "停止"
+                                                )
+                                              : null
+                                      )
+                                  )
+                              )
+                          )
+                      )
+                  )
+                : el("div", { class: "qqb-empty" }, "暂无发送记录。")
+        );
+    }
+
+    // --- Tab 5: Safety Pacing & Legacy Import (supports decimal seconds!) ---
+    function renderSettingsTab() {
+        const s = ui.state;
+        const cfg = s?.settings || { minDelaySec: 3, maxDelaySec: 7, stopOnUncertain: true };
+        const minInput = el("input", {
+            class: "qqb-input",
+            type: "number",
+            step: "any",
+            min: "0",
+            max: "120",
+            style: "width:90px",
+            value: String(cfg.minDelaySec),
+        });
+        const maxInput = el("input", {
+            class: "qqb-input",
+            type: "number",
+            step: "any",
+            min: "0",
+            max: "300",
+            style: "width:90px",
+            value: String(cfg.maxDelaySec),
+        });
+        const stopCheckbox = el("input", {
+            type: "checkbox",
+            checked: cfg.stopOnUncertain,
+        });
+
+        return el(
+            "div",
+            { class: "qqb-card" },
+            el("div", { class: "qqb-card-header" }, el("span", {}, "防风控安全间隔设置")),
+            el(
+                "div",
+                { class: "qqb-row" },
+                el("span", {}, "每两条消息之间随机停顿："),
+                minInput,
+                el("span", {}, "秒 至"),
+                maxInput,
+                el("span", {}, "秒（支持小数，如 0.5 ~ 2.5；人多时推荐 3 ~ 8 秒）")
+            ),
+            el(
+                "label",
+                { class: "qqb-row", style: "cursor:pointer" },
+                stopCheckbox,
+                "某条消息出现「结果未知」（超时/断连）时自动停止本批次，防止重复轰炸"
+            ),
+            el(
+                "div",
+                { class: "qqb-row" },
+                el(
+                    "button",
+                    {
+                        class: "qqb-btn primary",
+                        onClick: async () => {
+                            try {
+                                const saved = await api.updateSettings({
+                                    minDelaySec: minInput.value,
+                                    maxDelaySec: maxInput.value,
+                                    stopOnUncertain: stopCheckbox.checked,
+                                });
+                                await reloadState();
+                                setNotice("ok", `安全间隔已保存：${saved.minDelaySec} ~ ${saved.maxDelaySec} 秒/条。`);
+                            } catch (err) {
+                                setNotice("err", err?.message || String(err));
+                            }
+                        },
+                    },
+                    "保存设置"
+                )
+            ),
+            el("hr", { style: "border:none;border-top:1px solid var(--qqb-border);margin:6px 0" }),
+            el("div", { class: "qqb-card-header" }, el("span", {}, "从原「QQ群发助手.exe」迁移数据")),
+            el("div", { class: "qqb-muted" }, `检测路径：${s?.legacyDbPath || "%LOCALAPPDATA%\\QQBroadcast\\dispatch.sqlite3"}（严格只读导入，绝不修改原软件数据）`),
+            el(
+                "div",
+                { class: "qqb-row" },
+                el(
+                    "button",
+                    {
+                        class: "qqb-btn",
+                        disabled: !s?.auth?.uin,
+                        onClick: handleImportLegacy,
+                    },
+                    "一键导入当前账号的名单与定时任务"
+                )
+            )
+        );
+    }
+
+    // --- Main render ---
+    function render() {
+        root.innerHTML = "";
+        const s = ui.state;
+        const auth = s?.auth || {};
+        const contacts = s?.contacts || [];
+        const friendCnt = contacts.filter((c) => c.kind === "friend").length;
+        const groupCnt = contacts.filter((c) => c.kind === "group").length;
+
+        root.appendChild(
+            el(
+                "div",
+                { class: "qqb-header" },
+                el(
+                    "div",
+                    { class: "qqb-account-badge" },
+                    el("span", { class: `qqb-dot${auth.uin ? " online" : ""}` }),
+                    el(
+                        "div",
+                        {},
+                        el(
+                            "div",
+                            { class: "qqb-title" },
+                            auth.uin ? `当前账号：${auth.uin}${auth.nickName ? `（${auth.nickName}）` : ""}` : "等待识别当前登录 QQ 号..."
+                        ),
+                        el(
+                            "div",
+                            { class: "qqb-subtitle" },
+                            contacts.length
+                                ? `已同步 ${friendCnt} 位好友 / ${groupCnt} 个群聊${s.contactsUpdatedAt ? ` · 更新于 ${s.contactsUpdatedAt}` : ""}`
+                                : "复用当前已登录 QQ 会话，无需重新扫码或踢下线"
+                        )
+                    )
+                ),
+                el(
+                    "div",
+                    { class: "qqb-actions" },
+                    el(
+                        "button",
+                        {
+                            class: "qqb-btn primary",
+                            disabled: ui.loadingContacts,
+                            onClick: handleRefreshContacts,
+                        },
+                        ui.loadingContacts ? "正在同步..." : "刷新通讯录"
+                    ),
+                    el(
+                        "button",
+                        {
+                            class: "qqb-btn",
+                            disabled: !auth.uin,
+                            onClick: handleImportLegacy,
+                        },
+                        "从原软件导入"
+                    )
+                )
+            )
+        );
+
+        if (ui.notice) {
+            root.appendChild(
+                el(
+                    "div",
+                    { class: `qqb-banner ${ui.notice.type}` },
+                    el("span", {}, ui.notice.text),
+                    el("button", { class: "qqb-btn sm", onClick: () => setNotice(null, "") }, "×")
+                )
+            );
+        }
+
+        const tabs = [
+            ["compose", "群发消息"],
+            ["lists", `收件名单 (${(s?.lists || []).length})`],
+            ["tasks", `定时任务 (${(s?.tasks || []).length})`],
+            ["history", `发送记录 (${(s?.history || []).length})`],
+            ["settings", "防风控与导入"],
+        ];
+
+        root.appendChild(
+            el(
+                "div",
+                { class: "qqb-tabs" },
+                ...tabs.map(([id, label]) =>
+                    el(
+                        "button",
+                        {
+                            class: `qqb-tab${ui.tab === id ? " active" : ""}`,
+                            onClick: () => {
+                                ui.tab = id;
+                                render();
+                            },
+                        },
+                        label
+                    )
+                )
+            )
+        );
+
+        if (ui.tab === "compose") root.appendChild(renderComposeTab());
+        else if (ui.tab === "lists") root.appendChild(renderListsTab());
+        else if (ui.tab === "tasks") root.appendChild(renderTasksTab());
+        else if (ui.tab === "history") root.appendChild(renderHistoryTab());
+        else if (ui.tab === "settings") root.appendChild(renderSettingsTab());
+
+        if (ui.modal) {
+            root.appendChild(
+                el(
+                    "div",
+                    {
+                        class: "qqb-modal-mask",
+                        onClick: (e) => {
+                            if (e.target.classList.contains("qqb-modal-mask")) {
+                                ui.modal = null;
+                                render();
+                            }
+                        },
+                    },
+                    el(
+                        "div",
+                        { class: "qqb-modal" },
+                        el("div", { class: "qqb-title" }, ui.modal.title),
+                        ui.modal.bodyEl,
+                        el("div", { class: "qqb-row", style: "justify-content:flex-end" }, ...ui.modal.actions)
+                    )
+                )
+            );
+        }
+    }
+
+    await reloadState();
+};

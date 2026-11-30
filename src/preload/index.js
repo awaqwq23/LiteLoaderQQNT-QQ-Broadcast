@@ -1,0 +1,30 @@
+"use strict";
+
+const { contextBridge, ipcRenderer } = require("electron");
+
+contextBridge.exposeInMainWorld("qq_broadcast", {
+    reportAuth: (info) => ipcRenderer.invoke("qq_broadcast:reportAuth", info),
+    getState: () => ipcRenderer.invoke("qq_broadcast:getState"),
+    refreshContacts: () => ipcRenderer.invoke("qq_broadcast:refreshContacts"),
+    saveList: (payload) => ipcRenderer.invoke("qq_broadcast:saveList", payload),
+    removeList: (payload) => ipcRenderer.invoke("qq_broadcast:removeList", payload),
+    saveTask: (payload) => ipcRenderer.invoke("qq_broadcast:saveTask", payload),
+    toggleTask: (payload) => ipcRenderer.invoke("qq_broadcast:toggleTask", payload),
+    deleteTask: (payload) => ipcRenderer.invoke("qq_broadcast:deleteTask", payload),
+    startBroadcast: (payload) => ipcRenderer.invoke("qq_broadcast:startBroadcast", payload),
+    stopRun: (payload) => ipcRenderer.invoke("qq_broadcast:stopRun", payload),
+    getRunDetails: (payload) => ipcRenderer.invoke("qq_broadcast:getRunDetails", payload),
+    clearHistory: () => ipcRenderer.invoke("qq_broadcast:clearHistory"),
+    updateSettings: (patch) => ipcRenderer.invoke("qq_broadcast:updateSettings", patch),
+    importLegacy: (payload) => ipcRenderer.invoke("qq_broadcast:importLegacy", payload),
+    onStateChanged: (callback) => {
+        const handler = (_event, data) => callback(data);
+        ipcRenderer.on("qq_broadcast:state_changed", handler);
+        return () => ipcRenderer.removeListener("qq_broadcast:state_changed", handler);
+    },
+    onAuthUpdated: (callback) => {
+        const handler = (_event, data) => callback(data);
+        ipcRenderer.on("qq_broadcast:auth_updated", handler);
+        return () => ipcRenderer.removeListener("qq_broadcast:auth_updated", handler);
+    },
+});

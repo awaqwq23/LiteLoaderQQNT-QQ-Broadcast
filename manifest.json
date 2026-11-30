@@ -1,0 +1,36 @@
+{
+    "manifest_version": 4,
+    "type": "extension",
+    "name": "QQ 群发助手",
+    "slug": "qq_broadcast",
+    "description": "复用当前已登录 QQNT 会话的纯文本群发与定时任务插件，支持类 QQ 联系人选择器、收件名单、时间段随机触发与防风控随机间隔",
+    "version": "1.0.0",
+    "icon": "./icon.svg",
+    "authors": [
+        {
+            "name": "awaqwq233",
+            "link": "https://github.com/awaqwq23"
+        }
+    ],
+    "repository": {
+        "repo": "awaqwq23/LiteLoaderQQNT-QQ-Broadcast",
+        "branch": "main",
+        "release": {
+            "tag": "v1.0.0",
+            "file": "qq_broadcast.zip"
+        }
+    },
+    "platform": [
+        "win32",
+        "linux",
+        "darwin"
+    ],
+    "dependencies": [
+        "ipc_interceptor"
+    ],
+    "injects": {
+        "main": "./src/main/index.js",
+        "preload": "./src/preload/index.js",
+        "renderer": "./src/renderer/index.js"
+    }
+}
