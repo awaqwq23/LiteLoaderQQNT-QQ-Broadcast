@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { ipcMain, BrowserWindow } = require("electron");
 const { BroadcastStore, parseMessages } = require("./store");
-const { NtBridge, RejectedError } = require("./nt_bridge");
+const { NtBridge, RejectedError, nativeGroupCategoryFromRole } = require("./nt_bridge");
 const { BroadcastScheduler } = require("./scheduler");
 const { importFromLegacyDb, defaultLegacyDbPath } = require("./importer");
 
@@ -35,6 +35,93 @@ function broadcastToWindows(channel, payload) {
     }
 }
 
+/**
+ * Optional zero-coupling integration with `qq_group_categories` plugin.
+ * - Works seamlessly when `qq_group_categories` is installed (reads live custom categories + exact order + roles).
+ * - Gracefully degrades to QQ's native 3 group sections (我创建的群聊 / 我管理的群聊 / 我加入的群聊) when not installed.
+ */
+function loadGroupCategoriesMeta(account) {
+    const empty = { available: false, pluginActive: false, categories: [], assignments: {}, roles: {} };
+    const acc = String(account || "").trim();
+    if (!acc) return empty;
+
+    // 1. Live in-process bridge from qq_group_categories (preferred, always up-to-date)
+    try {
+        const liveApi = globalThis.__qqGroupCategoriesApi;
+        if (liveApi && typeof liveApi.getAccountCategories === "function") {
+            const snap = liveApi.getAccountCategories(acc);
+            if (snap && Array.isArray(snap.categories) && snap.categories.length) {
+                return {
+                    available: true,
+                    pluginActive: true,
+                    categories: snap.categories,
+                    assignments: snap.assignments || {},
+                    roles: snap.roles || {},
+                };
+            }
+        }
+    } catch { /* ignore */ }
+
+    // 2. Fallback: read qq_group_categories disk store if plugin data exists
+    try {
+        const gcPlugin = LiteLoader?.plugins?.qq_group_categories;
+        const candidates = [];
+        if (gcPlugin?.path?.data) {
+            candidates.push(path.join(gcPlugin.path.data, "group_categories.json"));
+        }
+        candidates.push(path.join(path.dirname(dataDir), "qq_group_categories", "group_categories.json"));
+
+        for (const candidate of candidates) {
+            if (!candidate || !fs.existsSync(candidate)) continue;
+            const parsed = JSON.parse(fs.readFileSync(candidate, "utf-8"));
+            const bucket = parsed?.accounts?.[acc];
+            if (bucket && Array.isArray(bucket.categories) && bucket.categories.length) {
+                const roles = {};
+                for (const [code, g] of Object.entries(bucket.groups || {})) {
+                    if (g && ["owner", "admin", "member"].includes(g.role)) {
+                        roles[code] = g.role;
+                    }
+                }
+                return {
+                    available: true,
+                    pluginActive: Boolean(gcPlugin && !gcPlugin.disabled),
+                    categories: bucket.categories.map((c) => ({
+                        id: c.id,
+                        name: c.name,
+                        isDefault: c.id === "default",
+                    })),
+                    assignments: { ...(bucket.assignments || {}) },
+                    roles,
+                };
+            }
+        }
+    } catch { /* ignore */ }
+
+    return empty;
+}
+
+function mergeContactsList(existingContacts, liveContacts) {
+    const merged = new Map((existingContacts || []).map((c) => [`${c.kind}:${c.peer}`, c]));
+    for (const c of liveContacts || []) {
+        const k = `${c.kind}:${c.peer}`;
+        const prev = merged.get(k);
+        const role = c.kind === "group"
+            ? (!c.roleUnknown && c.role ? c.role : (c.role && c.role !== "member" ? c.role : prev?.role || c.role || "member"))
+            : "";
+        const category = c.kind === "group"
+            ? nativeGroupCategoryFromRole(role)
+            : ((c.category && c.category !== "默认分组") ? c.category : (prev?.category || c.category || "默认分组"));
+        merged.set(k, {
+            ...prev,
+            ...c,
+            uid: c.uid || prev?.uid || "",
+            role,
+            category,
+        });
+    }
+    return Array.from(merged.values());
+}
+
 let _startupAutoSyncDone = false;
 const bridge = new NtBridge({
     onAuthUpdate(auth) {
@@ -47,18 +134,7 @@ const bridge = new NtBridge({
                     const account = String(auth.uin);
                     if (liveContacts.length) {
                         const existing = store.getContacts(account);
-                        const merged = new Map(existing.contacts.map((c) => [`${c.kind}:${c.peer}`, c]));
-                        for (const c of liveContacts) {
-                            const k = `${c.kind}:${c.peer}`;
-                            const prev = merged.get(k);
-                            merged.set(k, {
-                                ...prev,
-                                ...c,
-                                uid: c.uid || prev?.uid || "",
-                                category: (c.category && c.category !== "默认分组") ? c.category : (prev?.category || c.category || "默认分组"),
-                            });
-                        }
-                        store.cacheContacts(account, Array.from(merged.values()));
+                        store.cacheContacts(account, mergeContactsList(existing.contacts, liveContacts));
                     }
                     writeStatusSnapshot("startup_ready", {
                         auth: bridge.getAuth(),
@@ -104,6 +180,25 @@ const scheduler = new BroadcastScheduler({
 bridge.init();
 scheduler.start();
 
+// Subscribe to live category changes from qq_group_categories if loaded now or shortly after
+let _gcSubscribed = false;
+function trySubscribeGroupCategories() {
+    if (_gcSubscribed) return;
+    const liveApi = globalThis.__qqGroupCategoriesApi;
+    if (liveApi && typeof liveApi.subscribe === "function") {
+        _gcSubscribed = true;
+        liveApi.subscribe((reason) => {
+            if (reason === "auth") return;
+            broadcastToWindows("qq_broadcast:state_changed", {
+                event: "group_categories_updated",
+                status: scheduler.getStatus(),
+            });
+        });
+    }
+}
+trySubscribeGroupCategories();
+setTimeout(trySubscribeGroupCategories, 2500);
+
 async function requireAccount(explicitAccount) {
     if (!explicitAccount && !bridge.getAuth().uin) {
         await bridge.ensureAuth();
@@ -123,6 +218,7 @@ ipcMain.handle("qq_broadcast:reportAuth", (event, info) => {
 });
 
 ipcMain.handle("qq_broadcast:getState", async () => {
+    trySubscribeGroupCategories();
     const auth = await bridge.ensureAuth();
     const account = auth.uin;
     const settings = store.getSettings();
@@ -135,6 +231,7 @@ ipcMain.handle("qq_broadcast:getState", async () => {
             scheduler: scheduler.getStatus(),
             contacts: [],
             contactsUpdatedAt: "",
+            groupCategories: loadGroupCategoriesMeta(""),
             lists: [],
             tasks: [],
             history: [],
@@ -148,6 +245,7 @@ ipcMain.handle("qq_broadcast:getState", async () => {
         scheduler: scheduler.getStatus(),
         contacts,
         contactsUpdatedAt: updatedAt,
+        groupCategories: loadGroupCategoriesMeta(account),
         lists: store.getLists(account),
         tasks: store.getTasks(account),
         history: store.getHistory(account),
@@ -162,19 +260,7 @@ ipcMain.handle("qq_broadcast:refreshContacts", async () => {
         if (existing.contacts.length) return existing;
         return store.cacheContacts(account, []);
     }
-    // Merge existing cached contacts with freshly synced live contacts (live contacts win & backfill uid)
-    const merged = new Map(existing.contacts.map((c) => [`${c.kind}:${c.peer}`, c]));
-    for (const c of liveContacts) {
-        const k = `${c.kind}:${c.peer}`;
-        const prev = merged.get(k);
-        merged.set(k, {
-            ...prev,
-            ...c,
-            uid: c.uid || prev?.uid || "",
-            category: (c.category && c.category !== "默认分组") ? c.category : (prev?.category || c.category || "默认分组"),
-        });
-    }
-    return store.cacheContacts(account, Array.from(merged.values()));
+    return store.cacheContacts(account, mergeContactsList(existing.contacts, liveContacts));
 });
 
 ipcMain.handle("qq_broadcast:saveList", async (_e, { name, members, listId }) => {
@@ -243,4 +329,5 @@ function onBrowserWindowCreated(window) {
 
 module.exports = {
     onBrowserWindowCreated,
+    loadGroupCategoriesMeta,
 };

@@ -133,25 +133,135 @@ function splitMessagesClient(text) {
         .filter(Boolean);
 }
 
-function groupContactsByCategory(contacts, query, kindFilter = "all") {
+const GROUP_ROLE_PRIORITY = { owner: 0, admin: 1, member: 2 };
+const NATIVE_GROUP_CATS = ["我创建的群聊", "我管理的群聊", "我加入的群聊"];
+
+function resolveGroupRole(c, groupCategories) {
+    const gcRole = groupCategories?.roles?.[c.peer];
+    if (gcRole === "owner" || gcRole === "admin") return gcRole;
+    if (c.role === "owner" || c.role === "admin") return c.role;
+    if (c.category === "我创建的群聊") return "owner";
+    if (c.category === "我管理的群聊") return "admin";
+    return gcRole || c.role || "member";
+}
+
+function nativeGroupCatForRole(role) {
+    if (role === "owner") return "我创建的群聊";
+    if (role === "admin") return "我管理的群聊";
+    return "我加入的群聊";
+}
+
+function createGroupRoleBadge(role) {
+    if (role === "owner") return el("span", { class: "qqb-role-badge owner", title: "你是本群群主" }, "群主");
+    if (role === "admin") return el("span", { class: "qqb-role-badge admin", title: "你是本群管理员" }, "管理员");
+    return null;
+}
+
+/**
+ * Group friends & QQ groups into selectable tree sections.
+ * Compatible with BOTH:
+ * - Standalone QQ native group categories (我创建的群聊 / 我管理的群聊 / 我加入的群聊)
+ * - `qq_group_categories` custom categories (preserving user's exact drag order)
+ */
+function groupContactsByCategory(contacts, query, kindFilter = "all", groupCategories = null, groupViewMode = "auto") {
     const q = String(query || "").trim().toLowerCase();
-    const groups = new Map();
-    for (const c of contacts || []) {
-        if (kindFilter !== "all" && c.kind !== kindFilter) continue;
-        if (q) {
-            const hay = `${c.name} ${c.nickname} ${c.remark} ${c.peer} ${c.category}`.toLowerCase();
-            if (!hay.includes(q)) continue;
+    const useCustomGroups = Boolean(groupCategories?.available) && groupViewMode !== "native";
+    const sections = [];
+
+    // 1. Friends (grouped by QQ native friend category)
+    if (kindFilter === "all" || kindFilter === "friend") {
+        const friendBuckets = new Map();
+        for (const c of contacts || []) {
+            if (c.kind !== "friend") continue;
+            const cat = c.category || "默认分组";
+            if (q) {
+                const hay = `${c.name} ${c.nickname} ${c.remark} ${c.peer} ${cat}`.toLowerCase();
+                if (!hay.includes(q)) continue;
+            }
+            if (!friendBuckets.has(cat)) friendBuckets.set(cat, []);
+            friendBuckets.get(cat).push(c);
         }
-        const cat = c.category || (c.kind === "group" ? "群聊" : "默认分组");
-        if (!groups.has(cat)) groups.set(cat, []);
-        groups.get(cat).push(c);
+        const friendEntries = Array.from(friendBuckets.entries()).sort(([a], [b]) => a.localeCompare(b, "zh-CN"));
+        for (const [catName, rows] of friendEntries) {
+            sections.push({
+                key: `friend:${catName}`,
+                label: catName,
+                scope: "friend",
+                rows,
+            });
+        }
     }
-    const entries = Array.from(groups.entries()).sort(([a], [b]) => {
-        if (a === "群聊" && b !== "群聊") return 1;
-        if (b === "群聊" && a !== "群聊") return -1;
-        return a.localeCompare(b, "zh-CN");
-    });
-    return entries;
+
+    // 2. Groups (custom categories from qq_group_categories OR native 我创建/我管理/我加入)
+    if (kindFilter === "all" || kindFilter === "group") {
+        const groupContacts = (contacts || [])
+            .filter((c) => c.kind === "group")
+            .map((c) => ({ ...c, _resolvedRole: resolveGroupRole(c, groupCategories) }));
+
+        const sortGroupRows = (rows) =>
+            rows.sort((a, b) => {
+                const ra = GROUP_ROLE_PRIORITY[a._resolvedRole] ?? 2;
+                const rb = GROUP_ROLE_PRIORITY[b._resolvedRole] ?? 2;
+                if (ra !== rb) return ra - rb;
+                const na = String(a.remark || a.nickname || a.name || a.peer);
+                const nb = String(b.remark || b.nickname || b.name || b.peer);
+                return na.localeCompare(nb, "zh-CN") || String(a.peer).localeCompare(String(b.peer));
+            });
+
+        if (useCustomGroups) {
+            const customCats = groupCategories.categories || [];
+            const assignments = groupCategories.assignments || {};
+            const validIds = new Set(customCats.map((c) => c.id));
+            const fallbackId = validIds.has("default") ? "default" : customCats[0]?.id || "default";
+            const catNameById = new Map(customCats.map((c) => [c.id, c.name]));
+            const buckets = new Map(customCats.map((c) => [c.id, []]));
+
+            for (const g of groupContacts) {
+                const assigned = assignments[g.peer];
+                const catId = assigned && validIds.has(assigned) ? assigned : fallbackId;
+                const catName = catNameById.get(catId) || "默认分组";
+                if (q) {
+                    const hay = `${g.name} ${g.nickname} ${g.remark} ${g.peer} ${catName}`.toLowerCase();
+                    if (!hay.includes(q)) continue;
+                }
+                if (!buckets.has(catId)) buckets.set(catId, []);
+                buckets.get(catId).push(g);
+            }
+
+            for (const cat of customCats) {
+                const rows = sortGroupRows(buckets.get(cat.id) || []);
+                if (!rows.length) continue;
+                sections.push({
+                    key: `group_custom:${cat.id}`,
+                    label: cat.name,
+                    scope: "group",
+                    rows,
+                });
+            }
+        } else {
+            const nativeBuckets = new Map(NATIVE_GROUP_CATS.map((name) => [name, []]));
+            for (const g of groupContacts) {
+                const nativeCat = nativeGroupCatForRole(g._resolvedRole);
+                if (q) {
+                    const hay = `${g.name} ${g.nickname} ${g.remark} ${g.peer} ${nativeCat}`.toLowerCase();
+                    if (!hay.includes(q)) continue;
+                }
+                nativeBuckets.get(nativeCat).push(g);
+            }
+            for (const catName of NATIVE_GROUP_CATS) {
+                const rows = sortGroupRows(nativeBuckets.get(catName) || []);
+                if (!rows.length) continue;
+                sections.push({
+                    key: `group_native:${catName}`,
+                    label: catName,
+                    scope: "group",
+                    rows,
+                });
+            }
+        }
+    }
+
+    return sections;
 }
 
 /**
@@ -204,7 +314,8 @@ export const onSettingWindowCreated = async (view) => {
         // Compose tab state
         search: "",
         kindFilter: "all", // all | friend | group
-        expandedCats: new Set(["群聊"]),
+        groupViewMode: "auto", // auto (custom if qq_group_categories available, else native) | custom | native
+        expandedCats: new Set(["group_native:我创建的群聊", "group_native:我管理的群聊", "group_native:我加入的群聊", "group_custom:default"]),
         selectedKeys: new Set(),
         composeText: "",
         selectedListId: "",
@@ -319,8 +430,55 @@ export const onSettingWindowCreated = async (view) => {
         return out;
     }
 
+    function renderGroupModeBar(kindFilter, onModeChange) {
+        if (kindFilter === "friend") return null;
+        const gc = ui.state?.groupCategories;
+        if (!gc?.available) {
+            return el(
+                "div",
+                { class: "qqb-group-mode-bar" },
+                el("span", {}, "群聊分组：QQ 原生（我创建 / 我管理 / 我加入）")
+            );
+        }
+        const activeCustom = ui.groupViewMode !== "native";
+        return el(
+            "div",
+            { class: "qqb-group-mode-bar" },
+            el("span", {}, "群聊分组方式："),
+            el(
+                "div",
+                { class: "qqb-mode-switch" },
+                el(
+                    "button",
+                    {
+                        class: `qqb-mode-pill${activeCustom ? " active" : ""}`,
+                        type: "button",
+                        onClick: () => {
+                            ui.groupViewMode = "custom";
+                            onModeChange();
+                        },
+                    },
+                    "自定义群分组"
+                ),
+                el(
+                    "button",
+                    {
+                        class: `qqb-mode-pill${!activeCustom ? " active" : ""}`,
+                        type: "button",
+                        onClick: () => {
+                            ui.groupViewMode = "native";
+                            onModeChange();
+                        },
+                    },
+                    "原生群分组"
+                )
+            )
+        );
+    }
+
     function renderContactTree(contacts, selectedSet, searchValue, kindFilter, expandedSet, onChange) {
-        const grouped = groupContactsByCategory(contacts, searchValue, kindFilter);
+        const gc = ui.state?.groupCategories || null;
+        const grouped = groupContactsByCategory(contacts, searchValue, kindFilter, gc, ui.groupViewMode);
         if (!grouped.length) {
             return el(
                 "div",
@@ -328,14 +486,16 @@ export const onSettingWindowCreated = async (view) => {
                 el("div", { class: "qqb-empty" }, contacts.length ? "没有匹配的联系人或群聊" : "暂无通讯录缓存，请先点右上角「刷新通讯录」")
             );
         }
-        const forceExpand = Boolean(searchValue && searchValue.trim()) || kindFilter === "group";
+        const forceExpand = Boolean(searchValue && searchValue.trim());
+        const showScopeTag = kindFilter === "all";
         const tree = el("div", { class: "qqb-tree" });
 
-        for (const [catName, rows] of grouped) {
+        for (const sec of grouped) {
+            const rows = sec.rows;
             const selectedInCat = rows.filter((r) => selectedSet.has(contactKey(r))).length;
             const allChecked = selectedInCat === rows.length && rows.length > 0;
             const partial = selectedInCat > 0 && selectedInCat < rows.length;
-            const isOpen = forceExpand || expandedSet.has(catName);
+            const isOpen = forceExpand || expandedSet.has(sec.key);
 
             const catCheckbox = el("input", {
                 type: "checkbox",
@@ -357,14 +517,15 @@ export const onSettingWindowCreated = async (view) => {
                 {
                     class: "qqb-cat-header",
                     onClick: () => {
-                        if (expandedSet.has(catName)) expandedSet.delete(catName);
-                        else expandedSet.add(catName);
+                        if (expandedSet.has(sec.key)) expandedSet.delete(sec.key);
+                        else expandedSet.add(sec.key);
                         onChange();
                     },
                 },
                 el("span", { class: "qqb-cat-arrow" }, isOpen ? "▾" : "▸"),
                 catCheckbox,
-                el("span", {}, catName),
+                showScopeTag ? el("span", { class: `qqb-cat-tag ${sec.scope}` }, sec.scope === "group" ? "群聊" : "好友") : null,
+                el("span", {}, sec.label),
                 el("span", { class: "qqb-cat-count" }, `${selectedInCat}/${rows.length}`)
             );
             tree.appendChild(header);
@@ -374,6 +535,7 @@ export const onSettingWindowCreated = async (view) => {
                     const k = contactKey(c);
                     const checked = selectedSet.has(k);
                     const { primary, orig } = formatContactPrimaryAndOrig(c);
+                    const roleBadge = c.kind === "group" ? createGroupRoleBadge(c._resolvedRole || resolveGroupRole(c, gc)) : null;
                     const row = el(
                         "label",
                         { class: `qqb-contact-row${checked ? " is-selected" : ""}` },
@@ -394,7 +556,8 @@ export const onSettingWindowCreated = async (view) => {
                                 "div",
                                 { class: "qqb-contact-line1" },
                                 el("span", { class: "qqb-contact-name", title: primary }, primary),
-                                orig ? el("span", { class: "qqb-contact-orig", title: orig }, orig) : null
+                                orig ? el("span", { class: "qqb-contact-orig", title: orig }, orig) : null,
+                                roleBadge
                             ),
                             el(
                                 "div",
@@ -421,6 +584,7 @@ export const onSettingWindowCreated = async (view) => {
         const groupCnt = contacts.filter((c) => c.kind === "group").length;
 
         const leftTitleEl = el("span", {}, `选择接收对象（已选 ${ui.selectedKeys.size}）`);
+        const groupModeHost = el("div", {});
         const treeHost = el("div", {});
         const selectedChipsHost = el("div", {});
         const composeStatsEl = el("div", { class: "qqb-muted" });
@@ -432,6 +596,9 @@ export const onSettingWindowCreated = async (view) => {
 
         function refreshComposeSelectionUI() {
             leftTitleEl.textContent = `选择接收对象（已选 ${ui.selectedKeys.size}）`;
+            groupModeHost.innerHTML = "";
+            const modeBar = renderGroupModeBar(ui.kindFilter, refreshComposeSelectionUI);
+            if (modeBar) groupModeHost.appendChild(modeBar);
             treeHost.innerHTML = "";
             treeHost.appendChild(
                 renderContactTree(contacts, ui.selectedKeys, ui.search, ui.kindFilter, ui.expandedCats, refreshComposeSelectionUI)
@@ -568,6 +735,7 @@ export const onSettingWindowCreated = async (view) => {
                 )
             ),
             filterBar,
+            groupModeHost,
             searchInput,
             treeHost
         );
@@ -740,6 +908,7 @@ export const onSettingWindowCreated = async (view) => {
         const contacts = ui.state?.contacts || [];
 
         if (ui.editingListId !== null) {
+            const editGroupModeHost = el("div", {});
             const addTreeHost = el("div", {});
             const addBtn = el(
                 "button",
@@ -764,6 +933,9 @@ export const onSettingWindowCreated = async (view) => {
             function refreshEditAddTree() {
                 addBtn.textContent = `加入勾选（${ui.editingListAddKeys.size}）`;
                 addBtn.disabled = ui.editingListAddKeys.size === 0;
+                editGroupModeHost.innerHTML = "";
+                const modeBar = renderGroupModeBar(ui.editingListKindFilter, refreshEditAddTree);
+                if (modeBar) editGroupModeHost.appendChild(modeBar);
                 addTreeHost.innerHTML = "";
                 addTreeHost.appendChild(
                     renderContactTree(
@@ -929,6 +1101,7 @@ export const onSettingWindowCreated = async (view) => {
                         { class: "qqb-card" },
                         el("div", { class: "qqb-card-header" }, el("span", {}, "从通讯录添加"), addBtn),
                         editFilterBar,
+                        editGroupModeHost,
                         editSearchInput,
                         addTreeHost
                     )

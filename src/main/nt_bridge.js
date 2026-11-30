@@ -37,12 +37,45 @@ function extractBuddyProfile(uid, raw) {
     return { uid: resolvedUid, uin, nickname: nick, remark };
 }
 
-function extractGroupEntry(g) {
+function inferGroupRole(raw, selfUid = "", selfUin = "") {
+    if (!raw || typeof raw !== "object") return { role: "member", roleUnknown: true };
+    if (raw.memberRole !== undefined && raw.memberRole !== null && raw.memberRole !== 0) {
+        const num = Number(raw.memberRole);
+        if (num === 4) return { role: "owner", roleUnknown: false };
+        if (num === 3) return { role: "admin", roleUnknown: false };
+        if (num === 2 || num === 1) return { role: "member", roleUnknown: false };
+    }
+    if (selfUid && raw.ownerUid && String(raw.ownerUid) === String(selfUid)) {
+        return { role: "owner", roleUnknown: false };
+    }
+    if (selfUin && raw.ownerUin && String(raw.ownerUin) === String(selfUin)) {
+        return { role: "owner", roleUnknown: false };
+    }
+    if (typeof raw.role === "string" && ["owner", "admin", "member"].includes(raw.role)) {
+        return { role: raw.role, roleUnknown: false };
+    }
+    if (raw.isOwner === true) return { role: "owner", roleUnknown: false };
+    if (raw.isAdmin === true) return { role: "admin", roleUnknown: false };
+    if (typeof raw.privilegeFlag === "number" && raw.privilegeFlag > 0) {
+        if ((raw.privilegeFlag & 1) !== 0) return { role: "owner", roleUnknown: false };
+        if ((raw.privilegeFlag & 2) !== 0) return { role: "admin", roleUnknown: false };
+    }
+    return { role: "member", roleUnknown: true };
+}
+
+function nativeGroupCategoryFromRole(role) {
+    if (role === "owner") return "我创建的群聊";
+    if (role === "admin") return "我管理的群聊";
+    return "我加入的群聊";
+}
+
+function extractGroupEntry(g, selfUid = "", selfUin = "") {
     if (!g || typeof g !== "object") return null;
     const code = String(g.groupCode || g.groupId || g.group_id || "").trim();
     if (!/^[0-9]+$/.test(code)) return null;
     const nickname = String(g.groupName || g.group_name || "").trim();
     const remark = String(g.remarkName || g.groupRemark || g.group_remark || "").trim();
+    const { role, roleUnknown } = inferGroupRole(g, selfUid, selfUin);
     return {
         kind: "group",
         peer: code,
@@ -50,7 +83,9 @@ function extractGroupEntry(g) {
         nickname,
         remark,
         name: remark || nickname || code,
-        category: "群聊",
+        role,
+        roleUnknown,
+        category: nativeGroupCategoryFromRole(role),
     };
 }
 
@@ -128,9 +163,25 @@ const MAIN_WINDOW_STORE_PROBE_JS = `(() => {
             const code = String(raw.groupCode || '').trim();
             if (!/^[0-9]{5,15}$/.test(code)) return;
             const gname = String(raw.groupName || '').trim();
-            if (!gname && !('memberCount' in raw) && !('maxMember' in raw)) return;
+            if (!gname && !('memberCount' in raw) && !('maxMember' in raw) && !('memberRole' in raw)) return;
             const remark = String(raw.remarkName || raw.groupRemark || '').trim();
             const prev = groupMap.get(code);
+            const memberRole = Number(raw.memberRole || prev?.memberRole || 0) || 0;
+            const privilegeFlag = raw.privilegeFlag ?? prev?.privilegeFlag;
+            const ownerUid = String(raw.ownerUid || prev?.ownerUid || '');
+            let role = prev?.role || 'member';
+            let roleUnknown = prev ? Boolean(prev.roleUnknown) : true;
+            if (memberRole === 4 || (out.auth?.uid && ownerUid && ownerUid === out.auth.uid) || (typeof privilegeFlag === 'number' && (privilegeFlag & 1) !== 0)) {
+                role = 'owner';
+                roleUnknown = false;
+            } else if (memberRole === 3 || (typeof privilegeFlag === 'number' && (privilegeFlag & 2) !== 0)) {
+                role = 'admin';
+                roleUnknown = false;
+            } else if (memberRole === 2 || memberRole === 1) {
+                role = 'member';
+                roleUnknown = false;
+            }
+            const nativeCat = role === 'owner' ? '我创建的群聊' : role === 'admin' ? '我管理的群聊' : '我加入的群聊';
             groupMap.set(code, {
                 kind: 'group',
                 peer: code,
@@ -138,7 +189,12 @@ const MAIN_WINDOW_STORE_PROBE_JS = `(() => {
                 nickname: gname || prev?.nickname || '',
                 remark: remark || prev?.remark || '',
                 name: remark || gname || prev?.name || code,
-                category: '群聊',
+                memberRole,
+                privilegeFlag,
+                ownerUid,
+                role,
+                roleUnknown,
+                category: nativeCat,
             });
         };
 
@@ -269,7 +325,7 @@ class NtBridge {
                 const list = payload?.groupList || (Array.isArray(payload) ? payload : []);
                 if (Array.isArray(list) && list.length) {
                     for (const g of list) {
-                        const entry = extractGroupEntry(g);
+                        const entry = extractGroupEntry(g, this.auth.uid, this.auth.uin);
                         if (entry) this.passiveGroups.set(entry.peer, entry);
                     }
                     this.onContactsPassive();
@@ -552,17 +608,37 @@ class NtBridge {
             if (!c || !c.kind || !c.peer) return;
             const key = `${c.kind}:${c.peer}`;
             const prev = merged.get(key);
-            if (!prev || (!prev.uid && c.uid) || (prev.category === "默认分组" && c.category && c.category !== "默认分组")) {
+            if (!prev) {
                 merged.set(key, {
                     kind: c.kind,
                     peer: String(c.peer),
-                    uid: String(c.uid || prev?.uid || ""),
-                    nickname: String(c.nickname || prev?.nickname || ""),
-                    remark: String(c.remark || prev?.remark || ""),
-                    name: String(c.remark || c.nickname || c.name || prev?.name || c.peer),
-                    category: String(c.category || prev?.category || (c.kind === "group" ? "群聊" : "默认分组")),
+                    uid: String(c.uid || ""),
+                    nickname: String(c.nickname || ""),
+                    remark: String(c.remark || ""),
+                    name: String(c.remark || c.nickname || c.name || c.peer),
+                    role: c.kind === "group" ? String(c.role || "member") : "",
+                    roleUnknown: Boolean(c.roleUnknown),
+                    category: String(c.category || (c.kind === "group" ? nativeGroupCategoryFromRole(c.role) : "默认分组")),
                 });
+                return;
             }
+            const resolvedRole = c.kind === "group"
+                ? (!c.roleUnknown && c.role ? c.role : !prev.roleUnknown && prev.role ? prev.role : (c.role && c.role !== "member" ? c.role : prev.role || "member"))
+                : "";
+            const resolvedCat = c.kind === "group"
+                ? nativeGroupCategoryFromRole(resolvedRole)
+                : ((c.category && c.category !== "默认分组") ? c.category : (prev.category || c.category || "默认分组"));
+            merged.set(key, {
+                kind: c.kind,
+                peer: String(c.peer),
+                uid: String(c.uid || prev.uid || ""),
+                nickname: String(c.nickname || prev.nickname || ""),
+                remark: String(c.remark || prev.remark || ""),
+                name: String(c.remark || c.nickname || c.name || prev.name || c.peer),
+                role: resolvedRole,
+                roleUnknown: Boolean(c.roleUnknown && prev.roleUnknown),
+                category: resolvedCat,
+            });
         };
 
         // 1. Live main window store contacts
@@ -638,31 +714,29 @@ class NtBridge {
             } catch { /* ignore */ }
         }
 
-        // 3. Active ntApi group list refresh if needed
-        if (!probed.groups?.length) {
-            for (const args of [
-                [{ force_refresh: false }, null],
-                [false, null],
-                [false],
-            ]) {
-                try {
-                    const payload = await this.invokeNt("nodeIKernelGroupService/getGroupList", args, {
-                        wait: "nodeIKernelGroupListener/onGroupListUpdate",
-                        timeoutMs: 3500,
-                    });
-                    const list = payload?.groupList || (Array.isArray(payload) ? payload : []);
-                    if (Array.isArray(list) && list.length) {
-                        for (const g of list) {
-                            const entry = extractGroupEntry(g);
-                            if (entry) {
-                                this.passiveGroups.set(entry.peer, entry);
-                                put(entry);
-                            }
+        // 3. Active ntApi group list refresh (also backfills exact memberRole for native 我创建/我管理/我加入分组)
+        for (const args of [
+            [{ force_refresh: false }, null],
+            [false, null],
+            [false],
+        ]) {
+            try {
+                const payload = await this.invokeNt("nodeIKernelGroupService/getGroupList", args, {
+                    wait: "nodeIKernelGroupListener/onGroupListUpdate",
+                    timeoutMs: 3500,
+                });
+                const list = payload?.groupList || (Array.isArray(payload) ? payload : []);
+                if (Array.isArray(list) && list.length) {
+                    for (const g of list) {
+                        const entry = extractGroupEntry(g, this.auth.uid, this.auth.uin);
+                        if (entry) {
+                            this.passiveGroups.set(entry.peer, entry);
+                            put(entry);
                         }
-                        break;
                     }
-                } catch { /* try next shape */ }
-            }
+                    break;
+                }
+            } catch { /* try next shape */ }
         }
 
         for (const g of this.passiveGroups.values()) put(g);
@@ -773,4 +847,6 @@ module.exports = {
     UncertainError,
     extractBuddyProfile,
     extractGroupEntry,
+    inferGroupRole,
+    nativeGroupCategoryFromRole,
 };

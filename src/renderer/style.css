@@ -554,3 +554,90 @@
     color: var(--qqb-subtext);
     font-size: 12px;
 }
+
+.qqb-role-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 1;
+    padding: 2px 5px;
+    border-radius: 4px;
+    flex-shrink: 0;
+    white-space: nowrap;
+}
+
+.qqb-role-badge.owner {
+    color: #c87d00;
+    background: rgba(250, 173, 20, 0.16);
+    border: 1px solid rgba(212, 136, 6, 0.36);
+}
+
+.qqb-role-badge.admin {
+    color: #168acd;
+    background: rgba(22, 138, 205, 0.14);
+    border: 1px solid rgba(22, 138, 205, 0.32);
+}
+
+@media (prefers-color-scheme: dark) {
+    .qqb-role-badge.owner {
+        color: #f6c344;
+        background: rgba(246, 195, 68, 0.17);
+        border-color: rgba(246, 195, 68, 0.38);
+    }
+
+    .qqb-role-badge.admin {
+        color: #5eb5f7;
+        background: rgba(94, 181, 247, 0.17);
+        border-color: rgba(94, 181, 247, 0.38);
+    }
+}
+
+.qqb-cat-tag {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--qqb-surface-2);
+    color: var(--qqb-subtext);
+    border: 1px solid var(--qqb-border);
+    flex-shrink: 0;
+}
+
+.qqb-cat-tag.group {
+    color: var(--qqb-accent);
+    border-color: rgba(82, 136, 193, 0.35);
+}
+
+.qqb-group-mode-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 11.5px;
+    color: var(--qqb-subtext);
+    padding: 2px 2px 0;
+}
+
+.qqb-mode-switch {
+    display: inline-flex;
+    gap: 4px;
+}
+
+.qqb-mode-pill {
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--qqb-border);
+    background: var(--qqb-bg);
+    color: var(--qqb-subtext);
+    font-size: 11px;
+    cursor: pointer;
+}
+
+.qqb-mode-pill.active {
+    background: var(--qqb-accent);
+    border-color: var(--qqb-accent);
+    color: #ffffff;
+    font-weight: 600;
+}

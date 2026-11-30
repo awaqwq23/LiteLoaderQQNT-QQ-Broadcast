@@ -245,6 +245,8 @@ class BroadcastStore {
             const kind = c?.kind;
             const peer = String(c?.peer || "").trim();
             if ((kind !== "friend" && kind !== "group") || !/^[0-9]+$/.test(peer)) continue;
+            const rawRole = String(c?.role || "").trim();
+            const role = kind === "group" ? (["owner", "admin", "member"].includes(rawRole) ? rawRole : "member") : "";
             dedup.set(`${kind}:${peer}`, {
                 kind,
                 peer,
@@ -252,7 +254,8 @@ class BroadcastStore {
                 nickname: String(c?.nickname || ""),
                 remark: String(c?.remark || ""),
                 name: String(c?.remark || c?.nickname || c?.name || peer),
-                category: String(c?.category || (kind === "group" ? "群聊" : "默认分组")),
+                role,
+                category: String(c?.category || (kind === "group" ? "我加入的群聊" : "默认分组")),
             });
         }
         bucket.contacts = Array.from(dedup.values());

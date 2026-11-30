@@ -4,7 +4,7 @@
     "name": "QQ 群发助手",
     "slug": "qq_broadcast",
     "description": "复用当前已登录 QQNT 会话的纯文本群发与定时任务插件，支持类 QQ 联系人选择器、收件名单、时间段随机触发与防风控随机间隔",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "icon": "./icon.svg",
     "authors": [
         {
@@ -16,7 +16,7 @@
         "repo": "awaqwq23/LiteLoaderQQNT-QQ-Broadcast",
         "branch": "main",
         "release": {
-            "tag": "v1.0.0",
+            "tag": "v1.1.0",
             "file": "qq_broadcast.zip"
         }
     },
