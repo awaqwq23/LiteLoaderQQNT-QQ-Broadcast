@@ -182,7 +182,8 @@ class BroadcastScheduler {
             let state;
             let detail;
             try {
-                detail = await this.sendMessage(nextItem.kind, nextItem.peer, text, nextItem.uid);
+                detail = await this.sendMessage(nextItem.kind, nextItem.peer, text, nextItem.uid,
+                    () => !this._stoppedRuns.has(key) && String(this.getActiveAccount()) === String(account));
                 state = "已受理";
             } catch (err) {
                 if (this.RejectedError && err instanceof this.RejectedError) {

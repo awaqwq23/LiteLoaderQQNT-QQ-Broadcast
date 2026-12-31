@@ -5,3 +5,5 @@ node_modules/
 *.corrupt
 .DS_Store
 Thumbs.db
+qq_voice/bin/
+qq_voice/src/nt_bridge.js

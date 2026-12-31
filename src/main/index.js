@@ -2,9 +2,10 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
-const { ipcMain, BrowserWindow } = require("electron");
+const { ipcMain, BrowserWindow, dialog } = require("electron");
 const { BroadcastStore, parseMessages } = require("./store");
 const { NtBridge, RejectedError, nativeGroupCategoryFromRole } = require("./nt_bridge");
+const files = require("./attachments");
 const { BroadcastScheduler } = require("./scheduler");
 const { importFromLegacyDb, defaultLegacyDbPath } = require("./importer");
 
@@ -167,7 +168,16 @@ const bridge = new NtBridge({
 const scheduler = new BroadcastScheduler({
     store,
     getActiveAccount: () => bridge.getAuth().uin,
-    sendMessage: (kind, peer, text, uid) => bridge.sendTextMessage(kind, peer, text, uid),
+    async sendMessage(kind, peer, message, uid, canSend) {
+        if (typeof message === "string") return bridge.sendTextMessage(kind, peer, message, uid, canSend);
+        let media;
+        try {
+            media = await files.element(message);
+        } catch (err) {
+            throw new RejectedError(err.message);
+        }
+        return bridge.sendElement(kind, peer, media, uid, canSend);
+    },
     RejectedError,
     onStateChanged: (event) => {
         broadcastToWindows("qq_broadcast:state_changed", {
@@ -217,7 +227,35 @@ ipcMain.handle("qq_broadcast:reportAuth", (event, info) => {
     });
 });
 
-ipcMain.handle("qq_broadcast:getState", async () => {
+ipcMain.handle("qq_broadcast:pickAttachments", async ({ sender }) => {
+    const account = await requireAccount();
+    const result = await dialog.showOpenDialog(BrowserWindow.fromWebContents(sender), {
+        title: "选择附件", properties: ["openFile", "multiSelections"],
+    });
+    return Promise.all(result.filePaths.map(async f => files.grant(sender, account, await files.describe(f))));
+});
+
+ipcMain.handle("qq_broadcast:importDraft", async ({ sender }) => {
+    const account = await requireAccount();
+    const win = BrowserWindow.fromWebContents(sender);
+    const result = await dialog.showOpenDialog(win, {
+        title: "导入任务草稿", properties: ["openFile"], filters: [{ name: "JSON 草稿", extensions: ["json"] }],
+    });
+    if (result.canceled) return null;
+    const draft = await files.readDraft(result.filePaths[0], account, store.getLists(account), store.getContacts(account).contacts);
+    if (draft.attachments.length) {
+        const consent = await dialog.showMessageBox(win, {
+            type: "question", buttons: ["取消", "加入草稿"], defaultId: 0, cancelId: 0,
+            message: "确认允许草稿使用以下本机文件？",
+            detail: draft.attachments.map(f => (f.type === "voice" ? "[语音] " : "[文件] ") + f.path).join("\n"),
+        });
+        if (consent.response !== 1) return null;
+    }
+    draft.attachments = draft.attachments.map(f => files.grant(sender, account, f));
+    return draft;
+});
+
+ipcMain.handle("qq_broadcast:getState", async ({ sender }) => {
     trySubscribeGroupCategories();
     const auth = await bridge.ensureAuth();
     const account = auth.uin;
@@ -247,7 +285,10 @@ ipcMain.handle("qq_broadcast:getState", async () => {
         contactsUpdatedAt: updatedAt,
         groupCategories: loadGroupCategoriesMeta(account),
         lists: store.getLists(account),
-        tasks: store.getTasks(account),
+        voiceReady: Boolean(globalThis.__qqVoiceV1?.prepare),
+        tasks: store.getTasks(account).map(t => ({
+            ...t, messages: t.messages.map(m => typeof m === "string" ? m : files.grant(sender, account, m)),
+        })),
         history: store.getHistory(account),
     };
 });
@@ -275,7 +316,9 @@ ipcMain.handle("qq_broadcast:removeList", async (_e, { listId, deleteTasks }) =>
 
 ipcMain.handle("qq_broadcast:saveTask", async (_e, payload) => {
     const account = await requireAccount();
-    return store.saveTask(account, payload || {});
+    const messages = await files.collect(_e.sender, account, payload.messages, payload.attachments);
+    if (account !== bridge.getAuth().uin) throw new Error("账号已切换，请重试。");
+    return store.saveTask(account, { ...payload, messages });
 });
 
 ipcMain.handle("qq_broadcast:toggleTask", async (_e, { taskId }) => {
@@ -289,9 +332,11 @@ ipcMain.handle("qq_broadcast:deleteTask", async (_e, { taskId }) => {
     return { ok: true };
 });
 
-ipcMain.handle("qq_broadcast:startBroadcast", async (_e, { title, members, rawText }) => {
+ipcMain.handle("qq_broadcast:startBroadcast", async (_e, { title, members, rawText, attachments, expectedAccount }) => {
     const account = await requireAccount();
-    const messages = parseMessages(rawText);
+    if (expectedAccount && expectedAccount !== account) throw new Error("登录账号已切换，请重新核对收件人。");
+    const messages = await files.collect(_e.sender, account, rawText?.trim() ? parseMessages(rawText) : [], attachments);
+    if (account !== bridge.getAuth().uin) throw new Error("账号已切换，请重试。");
     const run = store.enqueue(account, title || "手动群发", members, messages, null);
     scheduler.scheduleRun(account, run.id);
     return run;

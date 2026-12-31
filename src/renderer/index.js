@@ -318,6 +318,7 @@ export const onSettingWindowCreated = async (view) => {
         expandedCats: new Set(["group_native:我创建的群聊", "group_native:我管理的群聊", "group_native:我加入的群聊", "group_custom:default"]),
         selectedKeys: new Set(),
         composeText: "",
+        attachments: [],
         selectedListId: "",
         // Lists tab state
         editingListId: null,
@@ -575,6 +576,58 @@ export const onSettingWindowCreated = async (view) => {
     }
 
     // --- Tab 1: Compose & Send (with IME-safe persistent search & live partial updates) ---
+    function label(m) {
+        if (typeof m === "string") return m;
+        return (m.type === "voice" ? "[语音] " : "[文件] ") + m.path.split(/[\\/]/).pop();
+    }
+
+    async function importDraft() {
+        try {
+            const d = await api.importDraft();
+            if (!d) return;
+            if (d.schedule) {
+                ui.tab = "tasks";
+                openTaskForm({
+                    ...d.schedule, id: null, listId: d.listId, enabled: false,
+                    messages: [d.text, ...d.attachments],
+                });
+                setNotice("ok", "已载入定时草稿。核对名单、附件和时间后保存，随后在任务列表启用。");
+            } else {
+                ui.selectedKeys = new Set(d.keys);
+                ui.selectedListId = String(d.listId || "");
+                ui.composeText = d.text;
+                ui.attachments = d.attachments;
+                setNotice("ok", "已载入草稿，请核对收件人和内容后再发送。");
+            }
+        } catch (err) { setNotice("err", err.message); }
+    }
+
+    function attachmentEditor(form) {
+        const files = form.attachments;
+        return el("div", { style: "display:grid;gap:8px;min-width:0" },
+            el("div", { class: "qqb-row" },
+                el("button", { class: "qqb-btn sm", onClick: async () => {
+                    try {
+                        files.push(...await api.pickAttachments());
+                        render();
+                    } catch (err) { setNotice("err", err.message); }
+                } }, "＋ 添加文件"),
+                form === ui && el("button", { class: "qqb-btn sm", onClick: importDraft }, "导入 JSON 草稿"),
+                el("span", { class: "qqb-muted" }, ui.state?.voiceReady ? "先发文字，再按顺序发附件。语音最长 60 秒。" : "启用 QQ 语音助手后可选语音。")
+            ),
+            ...files.map((f, i) => el("div", { class: "qqb-row" },
+                el("span", { title: f.path, style: "flex:1;min-width:80px;overflow-wrap:anywhere" }, label(f)),
+                el("label", { class: "qqb-row" },
+                    el("input", { type: "checkbox", checked: f.type === "voice", disabled: !ui.state?.voiceReady && f.type !== "voice",
+                        onChange: e => { f.type = e.target.checked ? "voice" : "file"; render(); } }),
+                    "作为语音"
+                ),
+                el("button", { class: "qqb-btn sm", onClick: () => { files.splice(i, 1); render(); } }, "移除")
+            )),
+            files.length > 0 && form !== ui && el("div", { class: "qqb-muted" }, "定时任务会读取原路径。移动或修改文件后，请重新选择并保存。")
+        );
+    }
+
     function renderComposeTab() {
         const s = ui.state;
         const contacts = s?.contacts || [];
@@ -590,7 +643,7 @@ export const onSettingWindowCreated = async (view) => {
         const composeStatsEl = el("div", { class: "qqb-muted" });
 
         function updateComposeStats() {
-            const parsedMsgs = splitMessagesClient(ui.composeText);
+            const parsedMsgs = [...splitMessagesClient(ui.composeText), ...ui.attachments];
             composeStatsEl.textContent = `当前消息段数：${parsedMsgs.length} 条；预计总发送：${ui.selectedKeys.size * parsedMsgs.length} 条；安全随机间隔：${settings.minDelaySec} ~ ${settings.maxDelaySec} 秒/条（支持小数，可在「防风控与导入」调整）`;
         }
 
@@ -757,7 +810,7 @@ export const onSettingWindowCreated = async (view) => {
             el(
                 "div",
                 { class: "qqb-card-header" },
-                el("span", {}, "消息正文（仅发送纯文本）"),
+                el("span", {}, "消息与附件"),
                 el(
                     "button",
                     {
@@ -774,6 +827,7 @@ export const onSettingWindowCreated = async (view) => {
             ),
             selectedChipsHost,
             msgTextarea,
+            attachmentEditor(ui),
             composeStatsEl,
             el(
                 "div",
@@ -855,9 +909,11 @@ export const onSettingWindowCreated = async (view) => {
         const lists = s?.lists || [];
         const selectedList = lists.find((l) => String(l.id) === ui.selectedListId);
         const members = getSelectedMembers(ui.selectedKeys);
-        const messages = splitMessagesClient(ui.composeText);
+        const rawText = ui.composeText;
+        const attachments = ui.attachments.map(f => ({ ...f }));
+        const messages = [...splitMessagesClient(rawText), ...attachments];
         if (!members.length) return setNotice("err", "请先勾选至少一个接收对象。");
-        if (!messages.length) return setNotice("err", "请先填写消息正文。");
+        if (!messages.length) return setNotice("err", "请填写文字或选择文件。");
 
         const total = members.length * messages.length;
         const minSec = Number(s.settings.minDelaySec) || 0;
@@ -874,7 +930,10 @@ export const onSettingWindowCreated = async (view) => {
                 el("div", {}, `接收对象：${members.length} 个（${selectedList ? `基于名单「${selectedList.name}」` : "自定义勾选"}）`),
                 el("div", {}, `每人消息数：${messages.length} 条，总计 ${total} 条`),
                 el("div", { class: "qqb-muted" }, `安全间隔：每条随机停顿 ${minSec} ~ ${maxSec} 秒，预计耗时约 ${avgDisplay} 秒`),
-                el("div", { class: "qqb-muted" }, `首条预览：${messages[0].slice(0, 100)}`)
+                el("div", { style: "max-height:130px;overflow:auto;overflow-wrap:anywhere" },
+                    members.map(m => (m.kind === "group" ? "群 " : "好友 ") + m.name + " (" + m.peer + ")").join("、"),
+                    ...attachments.map(f => el("div", {}, label(f) + " · " + f.path))),
+                el("div", { class: "qqb-muted" }, `首条预览：${label(messages[0]).slice(0, 100)}`)
             ),
             actions: [
                 el("button", { class: "qqb-btn", onClick: () => { ui.modal = null; render(); } }, "取消"),
@@ -882,17 +941,20 @@ export const onSettingWindowCreated = async (view) => {
                     "button",
                     {
                         class: "qqb-btn primary",
-                        onClick: async () => {
+                        onClick: async event => {
+                            const button = event.currentTarget;
+                            button.disabled = true;
                             try {
                                 const title = selectedList ? `群发 · ${selectedList.name}` : "手动群发";
-                                const run = await api.startBroadcast({ title, members, rawText: ui.composeText });
+                                const run = await api.startBroadcast({ title, members, rawText, attachments, expectedAccount: s.auth.uin });
+                                ui.attachments = [];
                                 ui.modal = null;
                                 ui.tab = "history";
                                 await reloadState();
                                 setNotice("ok", `已启动群发批次 #${run.id}（共 ${run.items.length} 条），正在后台按安全间隔发送。`);
                             } catch (err) {
                                 setNotice("err", err?.message || String(err));
-                            }
+                            } finally { button.disabled = false; }
                         },
                     },
                     "确认发送"
@@ -1129,7 +1191,7 @@ export const onSettingWindowCreated = async (view) => {
                     el(
                         "div",
                         {},
-                        el("div", { style: "font-weight:600" }, lst.name),
+                        el("div", { style: "font-weight:600" }, lst.name + " · ID " + lst.id),
                         el("div", { class: "qqb-muted" }, `共 ${(lst.members || []).length} 个对象${linkedCount ? ` · 关联 ${linkedCount} 个定时任务` : ""}`)
                     ),
                     el(
@@ -1209,7 +1271,8 @@ export const onSettingWindowCreated = async (view) => {
                   clock: existing.clock,
                   endClock: existing.endClock || "10:00",
                   days: new Set(existing.days || []),
-                  text: (existing.messages || []).join("\n---\n"),
+                  attachments: (existing.messages || []).filter(m => typeof m !== "string").map(m => ({ ...m })),
+                  text: (existing.messages || []).filter(m => typeof m === "string").join("\n---\n"),
                   enabled: existing.enabled,
               }
             : {
@@ -1220,6 +1283,7 @@ export const onSettingWindowCreated = async (view) => {
                   endClock: "10:00",
                   days: new Set([0, 1, 2, 3, 4]),
                   text: "",
+                  attachments: [],
                   enabled: true,
               };
         render();
@@ -1345,6 +1409,7 @@ export const onSettingWindowCreated = async (view) => {
                         f.text = e.target.value;
                     },
                 }),
+                attachmentEditor(f),
                 el(
                     "div",
                     { class: "qqb-row", style: "justify-content:flex-end" },
@@ -1362,11 +1427,12 @@ export const onSettingWindowCreated = async (view) => {
                                         endClock: f.mode === "window" ? f.endClock.trim() : null,
                                         days: Array.from(f.days),
                                         messages: splitMessagesClient(f.text),
+                                        attachments: f.attachments,
                                         enabled: f.enabled,
                                     });
                                     ui.taskForm = null;
                                     await reloadState();
-                                    setNotice("ok", "定时任务已保存，只要 QQ 保持开启即会在后台自动执行。");
+                                    setNotice("ok", f.enabled ? "定时任务已保存，QQ 开启时会自动执行。" : "定时任务已保存，启用后才会执行。");
                                 } catch (err) {
                                     setNotice("err", err?.message || String(err));
                                 }
@@ -1410,7 +1476,7 @@ export const onSettingWindowCreated = async (view) => {
                               el(
                                   "div",
                                   { class: "qqb-muted", style: "margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" },
-                                  `内容（${(t.messages || []).length}条）：${(t.messages?.[0] || "").slice(0, 80)}`
+                                  `内容（${(t.messages || []).length}条）：${label(t.messages?.[0] || "").slice(0, 80)}`
                               )
                           ),
                           el(
@@ -1456,7 +1522,7 @@ export const onSettingWindowCreated = async (view) => {
                 "tr",
                 {},
                 el("td", {}, `${i.name} (${i.peer})`),
-                el("td", {}, `第 ${i.seq + 1} 条`),
+                el("td", {}, `第 ${i.seq + 1} 条`, el("div", { class: "qqb-muted" }, label(run.messages[i.seq]).slice(0, 60))),
                 el(
                     "td",
                     {},

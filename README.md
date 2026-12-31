@@ -1,6 +1,6 @@
 # LiteLoaderQQNT-QQ-Broadcast（QQ 群发助手）
 
-一款面向 **LiteLoaderQQNT v4** 的纯文本群发与定时任务插件。直接复用当前已登录的电脑版 QQNT 会话，无需额外启动外部协议端，也不会把桌面 QQ 踢下线。
+一款面向 **LiteLoaderQQNT v4** 的文字、文件群发与定时任务插件。直接复用当前已登录的电脑版 QQNT 会话，无需额外启动外部协议端，也不会把桌面 QQ 踢下线。
 
 ## 主要功能
 
@@ -14,10 +14,66 @@
 - **多条顺序发送**：正文中用单独一行 `---` 分隔多条纯文本，自动按顺序逐条发出。
 - **后台定时任务**：在 Electron 主进程后台运行（关闭设置页不影响触发）；支持**固定时间**与**时间段内随机一次**（支持跨午夜，重启沿用当天同一随机时刻，同日去重）。
 - **防风控保护机制**：
-  - 仅发送纯文本消息，不伪造 ARK 卡片、不发 `@全体成员`；
+  - 不伪造 ARK 卡片、不发 `@全体成员`；
   - 支持配置每两条消息之间的**随机发送间隔**（支持小数秒，默认 `3 ~ 7` 秒）；
   - 发送前二次核对弹窗，遇到超时/断连（「结果未知」）自动熔断停止当前批次，防止重复发包；
   - 随时一键停止正在进行的发送批次。
+
+## 文件与语音
+
+- **QQ 群发助手 1.2**：支持手动与定时群发，发送顺序为先文字、再附件，附件可逐个勾选作为语音发送。
+- **Windows QQ 语音助手（`qq_voice`）**：支持独立安装。两个插件均依赖 `ipc_interceptor`，安装或更新后需重启 QQ 生效。
+- **语音发送**：打开 QQ 语音助手设置页，或在聊天窗口按 `Ctrl+Alt+V`，选择好友/群与本机音频文件（最长 60 秒），确认后发送。
+- **语音导出**：播放语音后，在语音气泡上 `Shift+右键` 即可导出为 MP4（仅含 AAC 音轨）、M4A、MP3、WAV 或 SILK。
+
+### 源码构建
+
+先安装 Node.js 与 npm，准备支持 AAC 和 MP3 编码的 Windows FFmpeg。在仓库根目录运行以下命令。
+
+```powershell
+powershell -File ./build.ps1 -FFmpeg C:\tools\ffmpeg.exe
+```
+
+构建完成后，将在 `dist` 目录下生成两个独立的 zip 安装包。
+
+### JSON 草稿与命令行工具
+
+支持通过 AI 或脚本生成 JSON 草稿，在群发助手中点击 **导入 JSON 草稿**，核对收件人和附件后确认发送。定时草稿导入后默认处于暂停状态。
+
+构建后可在仓库根目录直接调用 Node 脚本。
+
+```powershell
+# 生成仅含附件的草稿
+node qq_voice/cli.cjs draft voice C:\media\a.mp3 task.json
+
+# 导出本地 amr 语音缓存
+node qq_voice/cli.cjs export C:\media\a.amr out.mp4
+```
+
+以下草稿在周一至周五每天 09:00 到 18:00 之间随机触发一次。
+
+```json
+{
+  "version": 1,
+  "text": "会议提醒",
+  "listId": 1,
+  "attachments": [
+    { "type": "file", "path": "C:\\media\\agenda.pdf" },
+    { "type": "voice", "path": "C:\\media\\a.mp3" }
+  ],
+  "schedule": {
+    "clock": "09:00",
+    "days": [0, 1, 2, 3, 4],
+    "endClock": "18:00"
+  }
+}
+```
+
+- `version`：固定为 `1`。
+- `text`：文字内容字符串；`listId`：收件名单页显示的数字 ID。
+- `attachments`：附件数组，每项 `type` 为 `file` 或 `voice`，`path` 为本机绝对路径。
+- `schedule`：定时配置，`clock` 为 `HH:mm`，`days` 为周一 `0` 到周日 `6` 的数组，`endClock` 可省略。
+- 手动草稿请省略 `schedule`，并用 `recipients` 数组代替 `listId`，每项包含 `kind`（`friend` 或 `group`）与 `peer`（字符串格式的 QQ 号或群号）。
 
 ## 前置依赖
 

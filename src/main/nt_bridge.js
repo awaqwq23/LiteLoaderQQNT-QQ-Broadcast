@@ -777,11 +777,19 @@ class NtBridge {
         return "";
     }
 
-    async sendTextMessage(kind, peer, text, knownUid = "") {
+    async sendTextMessage(kind, peer, text, knownUid = "", canSend) {
         const content = String(text || "");
         if (!content.trim()) {
             throw new RejectedError("发送内容不能为空");
         }
+        return this.sendElement(kind, peer, {
+            elementType: 1,
+            elementId: "",
+            textElement: { content, atType: 0, atUid: "", atTinyId: "", atNtUid: "" },
+        }, knownUid, canSend);
+    }
+
+    async sendElement(kind, peer, element, knownUid = "", canSend = () => true) {
         let chatType;
         let peerUid;
         if (kind === "group") {
@@ -805,24 +813,13 @@ class NtBridge {
                     peerUid,
                     guildId: "",
                 },
-                msgElements: [
-                    {
-                        elementType: 1,
-                        elementId: "",
-                        textElement: {
-                            content,
-                            atType: 0,
-                            atUid: "",
-                            atTinyId: "",
-                            atNtUid: "",
-                        },
-                    },
-                ],
+                msgElements: [element],
                 msgAttributeInfos: new Map(),
             },
             null,
         ];
 
+        if (!canSend()) throw new RejectedError("已停止发送或登录账号已变更");
         const res = await this.invokeNt("nodeIKernelMsgService/sendMsg", payload, {
             wait: true,
             timeoutMs: 15000,

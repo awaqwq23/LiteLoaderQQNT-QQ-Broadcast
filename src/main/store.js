@@ -52,6 +52,22 @@ function normalizeRecipients(rows, { allowEmpty = false } = {}) {
     return list;
 }
 
+function cleanMessagesForStore(messages) {
+    if (!Array.isArray(messages)) return parseMessages(messages);
+    return messages.map(m => {
+        if (typeof m === "string") return m.trim();
+        if (!["file", "voice"].includes(m?.type) || !path.isAbsolute(m.path || "") || !m.size || !m.mtimeMs) {
+            throw new Error("附件无效，请重新选择。");
+        }
+        return { type: m.type, path: m.path, size: m.size, mtimeMs: m.mtimeMs };
+    }).filter(Boolean);
+}
+
+function preview(message) {
+    if (typeof message === "string") return message.slice(0, 80);
+    return (message.type === "voice" ? "[语音] " : "[文件] ") + path.basename(message.path);
+}
+
 function isValidClock(value) {
     return typeof value === "string" && /^(?:[01][0-9]|2[0-3]):[0-5][0-9]$/.test(value);
 }
@@ -359,7 +375,7 @@ class BroadcastStore {
         }
         const cleanDays = Array.from(new Set((days || []).map(Number))).filter((d) => Number.isInteger(d) && d >= 0 && d <= 6).sort((a, b) => a - b);
         if (!cleanDays.length) throw new Error("请至少选择一个星期。");
-        const cleanMessages = Array.isArray(messages) ? messages.map((m) => String(m).trim()).filter(Boolean) : parseMessages(messages);
+        const cleanMessages = cleanMessagesForStore(messages);
         if (!cleanMessages.length) throw new Error("请填写定时消息。");
         const lid = Number(listId);
         if (!bucket.lists.some((l) => l.id === lid)) {
@@ -426,7 +442,7 @@ class BroadcastStore {
     enqueue(account, title, rows, messages, occurrence = null) {
         const bucket = this._ensureAccount(account);
         const members = normalizeRecipients(rows);
-        const cleanMessages = Array.isArray(messages) ? messages.map((m) => String(m).trim()).filter(Boolean) : parseMessages(messages);
+        const cleanMessages = cleanMessagesForStore(messages);
         if (!cleanMessages.length) throw new Error("请填写消息正文。");
 
         if (occurrence && bucket.runs.some((r) => r.occurrence === occurrence)) {
@@ -528,7 +544,7 @@ class BroadcastStore {
                 title: r.title,
                 created: r.created,
                 messagesCount: r.messages.length,
-                messagesPreview: (r.messages[0] || "").slice(0, 80),
+                messagesPreview: preview(r.messages[0] || ""),
                 total: r.items.length,
                 accepted: 0,
                 failed: 0,
