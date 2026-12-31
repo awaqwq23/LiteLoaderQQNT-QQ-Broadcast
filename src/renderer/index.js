@@ -490,27 +490,38 @@ export const onSettingWindowCreated = async (view) => {
         const showScopeTag = kindFilter === "all";
         const tree = el("div", { class: "qqb-tree" });
 
-        for (const sec of grouped) {
-            const rows = sec.rows;
-            const selectedInCat = rows.filter((r) => selectedSet.has(contactKey(r))).length;
-            const allChecked = selectedInCat === rows.length && rows.length > 0;
-            const partial = selectedInCat > 0 && selectedInCat < rows.length;
-            const isOpen = forceExpand || expandedSet.has(sec.key);
-
-            const catCheckbox = el("input", {
+        function bulkSelection(rows, label, accessibleName = label) {
+            const selected = rows.filter((row) => selectedSet.has(contactKey(row))).length;
+            const count = el("span", { class: "qqb-cat-count" }, `${selected}/${rows.length}`);
+            const checkbox = el("input", {
                 type: "checkbox",
-                checked: allChecked,
-                indeterminate: partial,
-                onClick: (e) => {
-                    e.stopPropagation();
-                    if (allChecked) {
-                        for (const r of rows) selectedSet.delete(contactKey(r));
-                    } else {
-                        for (const r of rows) selectedSet.add(contactKey(r));
+                "aria-label": accessibleName,
+                checked: selected === rows.length,
+                indeterminate: selected > 0 && selected < rows.length,
+                onChange: () => {
+                    for (const row of rows) {
+                        if (checkbox.checked) selectedSet.add(contactKey(row));
+                        else selectedSet.delete(contactKey(row));
                     }
                     onChange();
                 },
             });
+            const control = el("label", {
+                class: "qqb-bulk",
+                onClick: (e) => e.stopPropagation(),
+            }, checkbox, label);
+
+            return { control, count };
+        }
+
+        const scope = forceExpand ? "搜索结果" : { all: "好友和群聊", friend: "好友", group: "群聊" }[kindFilter];
+        const all = bulkSelection(grouped.flatMap((sec) => sec.rows), `全选${scope}`);
+        tree.appendChild(el("div", { class: "qqb-select-all" }, all.control, all.count));
+
+        for (const sec of grouped) {
+            const rows = sec.rows;
+            const isOpen = forceExpand || expandedSet.has(sec.key);
+            const category = bulkSelection(rows, "全选", `全选「${sec.label}」`);
 
             const header = el(
                 "div",
@@ -523,10 +534,10 @@ export const onSettingWindowCreated = async (view) => {
                     },
                 },
                 el("span", { class: "qqb-cat-arrow" }, isOpen ? "▾" : "▸"),
-                catCheckbox,
                 showScopeTag ? el("span", { class: `qqb-cat-tag ${sec.scope}` }, sec.scope === "group" ? "群聊" : "好友") : null,
-                el("span", {}, sec.label),
-                el("span", { class: "qqb-cat-count" }, `${selectedInCat}/${rows.length}`)
+                el("span", { class: "qqb-cat-name", title: sec.label }, sec.label),
+                category.count,
+                category.control
             );
             tree.appendChild(header);
 
