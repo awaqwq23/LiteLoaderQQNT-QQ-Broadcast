@@ -5,6 +5,7 @@ const path = require("node:path");
 const { randomUUID } = require("node:crypto");
 const { randomDelayMs } = require("./scheduler");
 const files = require("./attachments");
+const defaultPace = { min: 3, max: 8 };
 
 function timeWindow({ date, start, end }) {
     if (!/^\d{4}-\d\d-\d\d$/.test(date) || ![start, end].every(s => /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(s)) || start === end) {
@@ -51,8 +52,8 @@ function planImport(paths, rows) {
 }
 
 class Greetings {
-    constructor({ directory, store, scheduler, account, liveAccount, now = Date.now }) {
-        Object.assign(this, { directory, store, scheduler, account, liveAccount, now });
+    constructor({ directory, store, scheduler, account, liveAccount, now = Date.now, onChange }) {
+        Object.assign(this, { directory, store, scheduler, account, liveAccount, now, onChange });
         this.books = new Map();
         this.nextAt = 0;
         this.busy = false;
@@ -74,6 +75,7 @@ class Greetings {
                 if (!fs.existsSync(file)) continue;
                 const task = JSON.parse(fs.readFileSync(file, "utf8"));
                 if (task.id !== id || task.account !== account) throw new Error("任务账号不匹配。");
+                task.pace ??= { ...defaultPace };
                 let recovered = false;
                 task.preflight = false;
                 if (task.immediate && task.status === "armed") {
@@ -113,6 +115,18 @@ class Greetings {
         const file = path.join(dir, "task.json");
         fs.writeFileSync(file + ".tmp", JSON.stringify(task));
         fs.renameSync(file + ".tmp", file);
+        this.onChange?.(task.id, task.revision);
+    }
+
+    setPace(task, { min, max }) {
+        if (!["draft", "paused"].includes(task.status) || task.rows.some(r => r.state === "发送中")) {
+            throw new Error("请先暂停任务，等待当前发送结束。");
+        }
+        if (!Number.isFinite(min) || !Number.isFinite(max) || min < 1 || max > 300 || min > max) {
+            throw new Error("好友间隔须为 1 至 300 秒，最长间隔不能小于最短间隔。");
+        }
+        task.pace = { min, max };
+        this.save(task);
     }
 
     create(account) {
@@ -120,7 +134,7 @@ class Greetings {
         now.setDate(now.getDate() + 1);
         const date = [now.getFullYear(), String(now.getMonth() + 1).padStart(2, "0"), String(now.getDate()).padStart(2, "0")].join("-");
         const task = { id: randomUUID(), account, name: "专属祝福", date, start: "09:00", end: "10:00",
-            created: this.now(), status: "draft", revision: 0, rows: [] };
+            created: this.now(), status: "draft", revision: 0, rows: [], pace: { ...defaultPace } };
         const book = this.book(account);
         this.save(task);
         book.unshift(task);
@@ -189,13 +203,7 @@ class Greetings {
         const trial = { ...row, next: 0, detail: "" };
         this.busy = true;
         try {
-            await this.scheduler.runWhenIdle(async () => {
-                do {
-                    const wait = Math.max(this.nextAt, task.nextAt || 0) - this.now();
-                    if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
-                    await this.deliver(task, trial);
-                } while (trial.state === "发送中");
-            });
+            await this.scheduler.runWhenIdle(() => this.deliver(task, trial));
         } finally { this.busy = false; }
         return trial.state === "已受理" ? [] : ["试发" + trial.state + " · " + trial.detail];
     }
@@ -214,6 +222,7 @@ class Greetings {
         if (immediate && await this.liveAccount() !== task.account) throw new Error("无法核实当前 QQ 账号，请打开主窗口并刷新通讯录。");
         if (task.revision !== revision || this.account() !== task.account || window.until <= this.now()) throw new Error("任务或登录状态已变化，请重新核对。");
         Object.assign(task, window, { status: "armed", immediate, preflight: false, note: "" });
+        task.runStart = this.now();
         this.save(task);
         return [];
     }
@@ -221,7 +230,7 @@ class Greetings {
     change(task, action) {
         if (action === "pause" && task.status === "armed") task.status = "paused";
         else if (action === "resume" && task.status === "paused" && this.now() < task.until) {
-            task.status = "armed"; task.note = ""; task.preflight = false;
+            task.status = "armed"; task.note = ""; task.preflight = false; task.runStart = this.now();
         } else if (action === "edit" && ["paused", "armed"].includes(task.status)
             && !task.rows.some(r => !r.early && (!pending(r) || r.next))) {
             task.status = "draft"; task.immediate = false; task.note = "";
@@ -277,6 +286,17 @@ class Greetings {
         const waiting = direct ? [direct] : recipients(task);
         const row = waiting.find(r => r.next > 0) || waiting.find(r => r.priority) || waiting[0];
         if (!row) { this.finish(task); this.save(task); return; }
+        // Keep one queue slot for this friend, rechecking the account and deadline before every part.
+        do {
+            if (!await this.sendPart(task, row, direct, active)) return;
+        } while (active() && (direct ? row.state === "发送中" : pending(row)));
+        if (direct && row.state === "发送中") {
+            row.state = "未完成";
+            row.detail = "账号或任务已变化，已提交部分内容，请核实。";
+        }
+    }
+
+    async sendPart(task, row, direct, active) {
         const live = await this.liveAccount();
         if (live !== task.account || !active()) {
             if (direct) {
@@ -313,12 +333,16 @@ class Greetings {
                 task.note = "回执不明，已暂停。核实后继续将跳过该好友。";
             }
         }
-        this.nextAt = this.now() + randomDelayMs(settings.minDelaySec, settings.maxDelaySec);
-        if (direct) return;
-        task.nextAt = this.nextAt;
+        if (direct) return true;
+        if (row.state === "已受理") row.acceptedAt = this.now();
+        if (!pending(row)) {
+            this.nextAt = this.now() + randomDelayMs(task.pace.min, task.pace.max);
+            task.nextAt = this.nextAt;
+        }
         if (task.status === "armed" && !recipients(task).length) this.finish(task);
         if (task.status === "stopped" && task.immediate && task.rows.some(pending)) this.finish(task);
         this.save(task);
+        return true;
     }
 }
 

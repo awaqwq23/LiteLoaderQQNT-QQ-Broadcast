@@ -195,7 +195,9 @@ const scheduler = new BroadcastScheduler({
 bridge.init();
 scheduler.start();
 
-require("./greeting_ipc").install({ dataDir, bridge, scheduler, store, requireAccount });
+require("./greeting_ipc").install({ dataDir, bridge, scheduler, store, requireAccount,
+    onChange: (id, revision) => broadcastToWindows("qq_broadcast:greeting_changed", { id, revision }),
+});
 
 // Subscribe to live category changes from qq_group_categories if loaded now or shortly after
 let _gcSubscribed = false;

@@ -50,9 +50,9 @@ async function convert(taskDir, input, source) {
     return { ...await files.describe(output, "voice"), prepared, source };
 }
 
-function install({ dataDir, bridge, scheduler, store, requireAccount }) {
+function install({ dataDir, bridge, scheduler, store, requireAccount, onChange }) {
     const manager = new Greetings({
-        directory: path.join(dataDir, "greetings"), store, scheduler, account: () => bridge.getAuth().uin,
+        directory: path.join(dataDir, "greetings"), store, scheduler, onChange, account: () => bridge.getAuth().uin,
         liveAccount: async () => {
             const windows = bridge.getChatWindows();
             const win = windows.find(w => w.webContents.getURL().includes("#/main")) || windows[0];
@@ -125,6 +125,10 @@ function install({ dataDir, bridge, scheduler, store, requireAccount }) {
             return snapshot(book, task);
         }
         if (task.revision !== data.revision) throw new Error("任务已变化，请重新载入。");
+        if (action === "pace") {
+            manager.setPace(task, data);
+            return snapshot(book, task);
+        }
         if (!["delete", "now"].includes(action) && task.status !== "draft") throw new Error("只有草稿可以修改。");
         locked.add(task.id);
         const issues = [];
@@ -182,6 +186,7 @@ function install({ dataDir, bridge, scheduler, store, requireAccount }) {
                         (now ? "本次仅发送已录音的待发好友，另有 " + missing + " 人未录音，留在草稿中。忽略原日期和截止时间，重启后暂停。" :
                             task.date + " " + task.start + " 至 " + (task.end < task.start ? "次日 " : "") + task.end +
                             "（本机时间）。已进入时段将立即开始，截止后停止新增发送。") +
+                        "\n同一好友按顺序连续发送，好友之间等待 " + task.pace.min + "～" + task.pace.max + " 秒。" +
                         "\n试发过的好友也会正式收到消息。" +
                         (merges ? "\n其中 " + merges + " 人使用合并卡片，会在本人会话保留素材。" : ""));
                 }, now));

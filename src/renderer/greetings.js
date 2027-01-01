@@ -129,7 +129,7 @@ export function greetingPanel({ api, el, state, contactKey, groupContactsByCateg
         say(["bulk", "folder"].includes(action) ? "正在逐份检查和转码，完成后显示导入报告…" : "正在处理…");
         if (action === "one") {
             const target = host.querySelector(".qqg-trial");
-            if (target) target.textContent = "等待确认或 QQ 回执，按发送间隔逐条试发…";
+            if (target) target.textContent = "确认后连续试发，等待 QQ 回执…";
         }
         try {
             if (action !== "reload") await flush();
@@ -153,7 +153,7 @@ export function greetingPanel({ api, el, state, contactKey, groupContactsByCateg
                 say(trialNotice);
                 issues = [];
             } else say(issues.length ? issues[0] : ({
-                check: "录音、好友身份和图片检查通过。", arm: "排期已确认，请保持电脑唤醒、QQ 在线。",
+                pace: "已保存本任务的好友间隔。", check: "录音、好友身份和图片检查通过。", arm: "排期已确认，请保持电脑唤醒、QQ 在线。",
                 now: "已开始执行待发名单，请保持 QQ 在线。", members: "名单已保存。",
                 record: "录音已保存。", voice: "已返回录音工作台。", copy: "文案处理完成。", saveDraft: "草稿已保存。",
             }[action] || ""));
@@ -274,6 +274,13 @@ export function greetingPanel({ api, el, state, contactKey, groupContactsByCateg
         return following.find(r => !missingOnly || !r.voice)?.peer;
     }
 
+    function deliveryStatus(row) {
+        if (!row.merge && row.next && ["待发送", "发送中"].includes(row.state)) {
+            return "已提交 " + row.next + "/" + [row.text, row.image, row.voice].filter(Boolean).length;
+        }
+        return row.state;
+    }
+
     function person(row, draft) {
         if (!row) return muted("点击「选择好友」建立名单，再逐个录制或按 QQ 号批量导入。");
         const editing = draft && row.state === "待发送";
@@ -297,7 +304,7 @@ export function greetingPanel({ api, el, state, contactKey, groupContactsByCateg
         }
         if (!editing) {
             if (draft) card.append(muted("此人已有正式发送记录，后续执行将跳过。请在 QQ 会话中核实结果。"));
-            card.append(muted([row.priority ? "优先" : "普通", row.merge ? "合并卡片" : "逐条", row.image, row.state, row.detail].filter(Boolean).join(" · ")),
+            card.append(muted([row.priority ? "优先" : "普通", row.merge ? "合并卡片" : "逐条", row.image, deliveryStatus(row), row.detail].filter(Boolean).join(" · ")),
                 el("div", { style: "white-space:pre-wrap;overflow-wrap:anywhere" }, row.text));
             return card;
         }
@@ -343,7 +350,7 @@ export function greetingPanel({ api, el, state, contactKey, groupContactsByCateg
                         onContextmenu: editing ? event => friendMenu(event, r) : null,
                         onClick: () => { stopAudio(); lastRecorded = ""; trialNotice = ""; current = r.peer; draw(); } },
                         el("span", {}, (r.priority ? "★ " : "") + r.name, el("small", {}, r.peer)),
-                        el("span", {}, editing && r.state === "待发送" ? (r.voice ? r.duration + " 秒" : "待录") : r.state)));
+                        el("span", {}, editing && r.state === "待发送" ? (r.voice ? r.duration + " 秒" : "待录") : deliveryStatus(r))));
                 }
             }
             const top = list.scrollTop;
@@ -360,29 +367,76 @@ export function greetingPanel({ api, el, state, contactKey, groupContactsByCateg
                 search, filters, list, editing && muted("右键好友或分组可移除，右键好友还可试发或移除图片。")), person(selected(), editing));
     }
 
+    function editPace() {
+        const field = (label, value) => el("input", { class: "qqb-input", type: "number", min: 1, max: 300,
+            step: "any", value, "aria-label": label, style: "width:90px" });
+        const min = field("最短间隔", task.pace.min), max = field("最长间隔", task.pace.max);
+        const error = el("div", { role: "alert", style: "color:var(--qqb-danger)" });
+        const box = el("dialog", { class: "qqg-help", "aria-label": "发送速度" },
+            el("strong", {}, "发送速度 · 仅本次祝福"),
+            el("p", {}, "每位好友的文字、图片、语音依次提交，收到 QQ 回执后就发下一条。换人时才等待，立即试发不计间隔。"),
+            line("好友间隔", min, "至", max, "秒"),
+            el("p", {}, "可设 1～300 秒，填相同数值可固定间隔。建议先用 3～8 秒，缩短间隔可能增加发送受限的风险。"),
+            error, line(button("取消", () => box.close()), button("恢复 3～8 秒", () => {
+                min.value = 3; max.value = 8; error.textContent = "";
+            }), button("保存间隔", () => {
+                const a = min.valueAsNumber, b = max.valueAsNumber;
+                if (!(a >= 1 && a <= b && b <= 300)) {
+                    error.textContent = "请填写 1 至 300 秒，最长间隔不能小于最短间隔。";
+                    return;
+                }
+                box.close();
+                perform("pace", { min: a, max: b });
+            }, "primary")));
+        box.addEventListener("close", () => box.remove(), { once: true });
+        host.append(box);
+        box.showModal();
+    }
+
+    function countdown() {
+        const node = host.querySelector(".qqg-countdown");
+        if (!node) return;
+        const now = Date.now();
+        const wait = Math.ceil((Math.max(task.from, task.nextAt || 0) - now) / 1000);
+        node.textContent = now < task.from ? "等待排期开始" : wait > 0 ? "下一位还需等待 " + wait + " 秒" : "等待队列或 QQ 回执";
+    }
+
     function progress() {
         const rows = task.immediate ? task.rows.filter(r => r.voice) : task.rows;
-        const settings = state().settings;
         const count = status => rows.filter(r => r.state === status).length;
-        const waiting = count("待发送") + count("发送中");
-        const remaining = rows.filter(r => r.state === "待发送").reduce((n, r) =>
+        const pending = rows.filter(r => ["待发送", "发送中"].includes(r.state));
+        const waiting = pending.length;
+        const remaining = pending.reduce((n, r) =>
             n + (r.merge ? 1 : 1 + Number(Boolean(r.image)) + Number(Boolean(r.text)) - r.next), 0);
-        const seconds = Math.round(Math.max(0, remaining - 1) * (settings.minDelaySec + settings.maxDelaySec) / 2);
+        const pace = task.pace;
+        const mean = pace ? (pace.min + pace.max) / 2 : 0;
+        const times = rows.filter(r => r.acceptedAt >= task.runStart).map(r => r.acceptedAt).sort((a, b) => a - b).slice(-11);
+        const actual = times.length > 1 ? (times.at(-1) - times[0]) / 1000 / (times.length - 1) : 0;
         const editing = task.status === "draft";
         const start = editing ? new Date(task.date + "T" + task.start) : new Date(task.from);
         const cutoff = editing ? new Date(task.date + "T" + task.end) : task.until;
         if (editing && task.end < task.start) cutoff.setDate(cutoff.getDate() + 1);
+        const seconds = Math.max(0, waiting - 1) * (editing ? mean : actual || mean);
+        const duration = seconds < 60 ? Math.round(seconds) + " 秒" : Math.ceil(seconds / 60) + " 分钟";
         const eta = Math.max(+start, Date.now(), task.nextAt || 0) + seconds * 1000;
         const ready = rows.filter(r => r.voice).length;
         return el("div", { class: "qqb-card" },
             el("strong", {}, editing ? "已备好录音 " + ready + " / " + rows.length + " · 缺 " + (rows.length - ready) + " 份"
                     + " · 可立即执行 " + rows.filter(r => r.voice && r.state === "待发送").length + " 人"
+                    + (count("已受理") ? " · 已受理 " + count("已受理") : "")
                 : "已受理 " + count("已受理") + " · 剩余 " + waiting + " · 失败 " + count("失败") + " · 结果未知 " + count("结果未知")
                     + " · 未发 " + (count("已截止") + count("已停止") + count("未完成"))),
             el("progress", { max: Math.max(rows.length, 1), value: editing ? ready : rows.length - waiting, style: "width:100%;accent-color:var(--qqb-accent)" }),
-            muted("优先 " + rows.filter(r => r.priority).length + " 人 · 剩余 " + remaining + " 条 · 仅间隔约 " + Math.ceil(seconds / 60) + " 分钟，另需上传和处理时间。"
-                + ((task.status === "armed" || reviewing) && waiting ? "按平均间隔估算约 " + clock(eta) + " 完成。" : "")),
-            waiting > 0 && eta >= cutoff && muted("按当前间隔可能超时，截止后停止新增发送。"));
+            pace ? line((editing || task.status === "paused") && !reviewing && button("发送速度", editPace, "sm",
+                recorder.active || count("发送中") > 0),
+                muted("好友间隔 " + pace.min + "～" + pace.max + " 秒 · 同一好友连续发送"),
+                task.status === "armed" && waiting > 0 && el("strong", { class: "qqg-countdown" }))
+                : muted("请完全退出并重开 QQ，加载新版祝福发送队列。"),
+            muted("优先 " + rows.filter(r => r.priority).length + " 人 · 剩余 " + remaining + " 条"
+                + (!editing && actual ? " · 近期受理 " + (60 / actual).toFixed(1) + " 人/分钟" : "")
+                + (pace && waiting && (editing || task.status === "armed") && Number.isFinite(eta)
+                    ? " · " + (editing || !actual ? "间隔共约 " + duration + "，未计上传和处理时间" : "按近期速度估算") + "，约 " + clock(eta) + " 完成" : "")),
+            pace && waiting > 0 && eta >= cutoff && muted("按当前速度可能超时，截止后停止新增发送。"));
     }
 
     function review() {
@@ -403,6 +457,7 @@ export function greetingPanel({ api, el, state, contactKey, groupContactsByCateg
         if (page) scroll.set(page, rememberScroll(host));
         page = picking ? "picker" : reviewing ? "review" : "roster";
         renderPage();
+        countdown();
         scroll.get(page)?.();
         if (reveal && page === "roster") {
             reveal = false;
@@ -488,13 +543,15 @@ export function greetingPanel({ api, el, state, contactKey, groupContactsByCateg
         }
     }
 
-    const poll = setInterval(async () => {
+    async function refreshProgress() {
         if (!host.isConnected) { stopAudio(); recorder.cancel(); return; }
         if (busy || host.querySelector("dialog[open]") || !["armed", "paused"].includes(task?.status) || !host.getClientRects().length) return;
         const before = task;
         try {
             const updateInfo = await call("list");
-            if (before === task && !busy && task.revision !== updateInfo.task?.revision) {
+            // Several receipts may arrive while an earlier snapshot is in flight. Only advance revisions.
+            if (before.id === task?.id && !busy && !dirty && !host.querySelector("dialog[open]")
+                && ["armed", "paused"].includes(task.status) && (!updateInfo.task || updateInfo.task.revision > task.revision)) {
                 const focused = host.querySelector(".qqg-grid input:focus");
                 update(updateInfo);
                 if (task && task.status !== before.status) say(task.note || statusLabel(task));
@@ -502,13 +559,20 @@ export function greetingPanel({ api, el, state, contactKey, groupContactsByCateg
                 if (focused) host.querySelector(".qqg-grid input")?.focus({ preventScroll: true });
             }
         } catch (err) { say(err.message); }
-    }, 2000);
+    }
+    const unsubscribe = api.onGreetingChanged?.(({ id, revision }) => {
+        if (task?.id === id && revision > task.revision) refreshProgress();
+    });
+    const poll = setInterval(refreshProgress, unsubscribe ? 5000 : 2000);
+    const timer = setInterval(countdown, 500);
     window.addEventListener("keydown", shortcuts);
     const cleanup = () => { stopAudio(); flush().catch(() => {}); };
     window.addEventListener("pagehide", cleanup, { once: true });
     perform("list");
     return { host, account, leave() {
         clearInterval(poll);
+        clearInterval(timer);
+        unsubscribe?.();
         window.removeEventListener("keydown", shortcuts);
         window.removeEventListener("pagehide", cleanup);
         recorder.dispose(); cleanup();

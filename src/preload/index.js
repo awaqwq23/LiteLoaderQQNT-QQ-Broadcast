@@ -4,6 +4,11 @@ const { contextBridge, ipcRenderer } = require("electron");
 
 contextBridge.exposeInMainWorld("qq_broadcast", {
     greeting: (action, payload) => ipcRenderer.invoke("qq_broadcast:greeting", action, payload),
+    onGreetingChanged: (callback) => {
+        const handler = (_event, data) => callback(data);
+        ipcRenderer.on("qq_broadcast:greeting_changed", handler);
+        return () => ipcRenderer.removeListener("qq_broadcast:greeting_changed", handler);
+    },
     listStickers: () => ipcRenderer.invoke("qq_broadcast:listStickers"),
     previewSticker: token => ipcRenderer.invoke("qq_broadcast:previewSticker", token),
     pickStickers: tokens => ipcRenderer.invoke("qq_broadcast:pickStickers", tokens),
