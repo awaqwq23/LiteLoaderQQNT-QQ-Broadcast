@@ -669,10 +669,12 @@
 }
 .qqg .qqg-review { text-align: left; white-space: pre-wrap; overflow-wrap: anywhere; flex-shrink: 0; }
 
-.qqg-group-row { display: flex; align-items: center; gap: 3px; }
-.qqg-group-row .qqg-group { flex: 1; min-width: 0; }
-.qqg-group-row .qqg-remove { background: transparent; border-color: transparent; color: var(--qqb-subtext); flex: none; padding: 4px; font-size: 11px; }
-.qqg-group-row .qqg-remove:hover { color: var(--qqb-danger); }
+.qqg-menu { position: fixed; inset: auto; margin: 0; width: max-content; min-width: 152px; max-width: min(300px, 95vw); border: 1px solid var(--qqb-border); border-radius: 10px; padding: 5px; color: var(--qqb-text); background: var(--qqb-bg); box-shadow: 0 5px 22px #0002; }
+.qqg-menu::backdrop { background: transparent; }
+.qqg-menu strong { display: block; font-size: 12px; padding: 6px 10px; color: var(--qqb-subtext); overflow-wrap: anywhere; }
+.qqg-menu .qqb-btn { display: block; text-align: left; width: 100%; background: transparent; border: none; padding: 8px 10px; }
+.qqg-menu .qqb-btn:hover { background: var(--qqb-surface-2); }
+.qqg-trial { overflow-wrap: anywhere; }
 .qqg-info { display: inline-grid; place-items: center; width: 19px; height: 19px; padding: 0; border: 1px solid currentColor; border-radius: 50%; background: transparent; color: var(--qqb-accent); cursor: pointer; font: bold 13px Georgia, serif; }
 .qqg-info:hover { background: var(--qqb-surface-2); }
 .qqg-help { width: min(410px, 85vw); border: 1px solid var(--qqb-border); border-radius: 12px; padding: 22px; color: var(--qqb-text); background: var(--qqb-bg); font-size: 14px; line-height: 1.7; }

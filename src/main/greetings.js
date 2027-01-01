@@ -24,6 +24,11 @@ function pending(row) {
     return row.state === "待发送";
 }
 
+// Formal immediate runs include only recorded recipients. Scheduled runs still require everyone.
+function recipients(task, immediate = task.immediate) {
+    return task.rows.filter(row => pending(row) && (!immediate || row.voice));
+}
+
 function planImport(paths, rows) {
     const byPeer = new Map(), issues = [], matches = [];
     for (const filename of paths) {
@@ -75,6 +80,15 @@ class Greetings {
                     task.status = "paused";
                     task.note = "立即执行的任务已中断，核对后可继续未发部分。";
                     recovered = true;
+                }
+                // Only unlock legacy test receipts on unscheduled drafts, never expand an approved schedule.
+                if (task.status === "draft") {
+                    for (const row of [...task.rows, ...(task.removed || [])]) {
+                        if (!row.early) continue;
+                        delete row.early;
+                        Object.assign(row, { state: "待发送", next: 0, detail: "" });
+                        recovered = true;
+                    }
                 }
                 for (const row of task.rows) {
                     if (row.state === "发送中") {
@@ -139,13 +153,13 @@ class Greetings {
         this.save(task);
     }
 
-    async validate(task) {
+    async validate(task, rows = recipients(task)) {
         const issues = [];
         const friends = new Map(this.store.getContacts(task.account).contacts.filter(c => c.kind === "friend").map(c => [c.peer, c]));
         if (!task.rows.length) issues.push("请先选择好友。");
         if (!globalThis.__qqVoiceV1?.prepare) issues.push("请启用 QQ 语音助手。");
         const ids = new Set();
-        for (const row of task.rows.filter(pending)) {
+        for (const row of rows) {
             const friend = friends.get(row.peer);
             const prefix = row.name + " (" + row.peer + ") · ";
             if (!friend || !row.uid?.startsWith("u_") || friend.uid !== row.uid || ids.has(row.uid)) {
@@ -164,37 +178,40 @@ class Greetings {
 
     async sendOne(task, peer, confirm) {
         const row = task.rows.find(r => r.peer === peer);
-        if (task.status !== "draft" || !row || !pending(row)) throw new Error("只能提前发送草稿中尚未发送的好友。");
+        if (task.status !== "draft" || !row || !pending(row)) throw new Error("请选择草稿中待发送的好友试发。");
         const revision = task.revision;
-        const issues = await this.validate({ ...task, rows: [row] });
+        const issues = await this.validate(task, [row]);
         if (issues.length) return issues;
         if (!await confirm()) return ["已取消，未发送。"];
         if (this.account() !== task.account || task.revision !== revision) throw new Error("账号或任务已变化，请重新核对。");
         if (this.busy || this.scheduler.getStatus().running) throw new Error("发送队列正在忙，请稍后再试。");
+        // Test receipts are ephemeral. Never write a test checkpoint into the formal task.
+        const trial = { ...row, next: 0, detail: "" };
         this.busy = true;
         try {
             await this.scheduler.runWhenIdle(async () => {
                 do {
                     const wait = Math.max(this.nextAt, task.nextAt || 0) - this.now();
                     if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
-                    await this.deliver(task, row);
-                } while (row.state === "发送中");
+                    await this.deliver(task, trial);
+                } while (trial.state === "发送中");
             });
         } finally { this.busy = false; }
-        return [];
+        return trial.state === "已受理" ? [] : ["试发" + trial.state + " · " + trial.detail];
     }
 
     async arm(task, confirm, immediate = false) {
         const early = immediate && task.status === "armed" && this.now() < task.from;
         if (task.status !== "draft" && !early) throw new Error("任务已开始或已结束。");
-        if (!task.rows.some(pending)) return ["没有待发送的好友。"];
+        const waiting = recipients(task, immediate);
+        if (!waiting.length) return [immediate ? "暂无准备好的待发好友，请先录音或导入录音。" : "没有待发送的好友。"];
         const window = immediate ? { from: this.now(), until: Number.MAX_SAFE_INTEGER } : timeWindow(task);
         if (window.until <= this.now()) throw new Error("发送窗口已经结束，请修改日期或时间。");
         const revision = task.revision;
-        const issues = await this.validate(task);
+        const issues = await this.validate(task, waiting);
         if (issues.length) return issues;
-        if (!await confirm()) return ["已取消，任务保持原状。"];
-        if (immediate && await this.liveAccount() !== task.account) throw new Error("请先打开当前账号的 QQ 主窗口。");
+        if (!await confirm(waiting)) return ["已取消，任务保持原状。"];
+        if (immediate && await this.liveAccount() !== task.account) throw new Error("无法核实当前 QQ 账号，请打开主窗口并刷新通讯录。");
         if (task.revision !== revision || this.account() !== task.account || window.until <= this.now()) throw new Error("任务或登录状态已变化，请重新核对。");
         Object.assign(task, window, { status: "armed", immediate, preflight: false, note: "" });
         this.save(task);
@@ -210,7 +227,8 @@ class Greetings {
             task.status = "draft"; task.immediate = false; task.note = "";
         } else if (action === "stop" && ["armed", "paused"].includes(task.status)) {
             task.status = "stopped";
-            for (const row of task.rows.filter(pending)) row.state = "已停止";
+            for (const row of recipients(task)) row.state = "已停止";
+            if (task.immediate && task.rows.some(pending) && !task.rows.some(r => r.state === "发送中")) this.finish(task);
         } else throw new Error("任务状态已变化，无法进行此操作。");
         this.save(task);
     }
@@ -245,18 +263,26 @@ class Greetings {
         } finally { this.busy = false; }
     }
 
+    finish(task) {
+        if (task.immediate && task.rows.some(pending)) {
+            task.status = "draft";
+            task.immediate = false;
+            task.note = "本次执行已结束。未录音的好友仍在草稿中，可继续准备。";
+        } else task.status = "done";
+    }
+
     async deliver(task, direct = null) {
         const active = () => this.account() === task.account && (direct ? task.status === "draft" :
             task.status === "armed" && this.now() >= task.from && this.now() < task.until);
-        const row = direct || task.rows.find(r => pending(r) && r.next > 0) || task.rows.find(r => pending(r) && r.priority) || task.rows.find(pending);
-        if (!row) { task.status = "done"; this.save(task); return; }
+        const waiting = direct ? [direct] : recipients(task);
+        const row = waiting.find(r => r.next > 0) || waiting.find(r => r.priority) || waiting[0];
+        if (!row) { this.finish(task); this.save(task); return; }
         const live = await this.liveAccount();
         if (live !== task.account || !active()) {
             if (direct) {
-                if (!row.next) throw new Error("未发送，请先打开当前账号的 QQ 主窗口。");
+                if (!row.next) throw new Error("未发送，无法核实当前 QQ 账号，请打开主窗口并刷新通讯录。");
                 row.state = "未完成";
                 row.detail = "账号已切换或主窗口不可用，已提交部分内容，请核实。";
-                this.save(task);
                 return;
             }
             if (active() && !task.note) {
@@ -265,12 +291,11 @@ class Greetings {
             }
             return;
         }
-        task.note = "";
+        if (!direct) task.note = "";
         const settings = this.store.getSettings();
         const messages = content(row);
-        if (direct) row.early = true;
         row.state = "发送中";
-        this.save(task); // Crash after this point must never automatically replay an uncertain delivery.
+        if (!direct) this.save(task); // Crash after this point must never automatically replay an uncertain delivery.
         try {
             const message = row.merge
                 ? await this.scheduler.prepareCard({ account: task.account, messages }, active)
@@ -288,8 +313,11 @@ class Greetings {
                 task.note = "回执不明，已暂停。核实后继续将跳过该好友。";
             }
         }
-        this.nextAt = task.nextAt = this.now() + randomDelayMs(settings.minDelaySec, settings.maxDelaySec);
-        if (task.status === "armed" && !task.rows.some(pending)) task.status = "done";
+        this.nextAt = this.now() + randomDelayMs(settings.minDelaySec, settings.maxDelaySec);
+        if (direct) return;
+        task.nextAt = this.nextAt;
+        if (task.status === "armed" && !recipients(task).length) this.finish(task);
+        if (task.status === "stopped" && task.immediate && task.rows.some(pending)) this.finish(task);
         this.save(task);
     }
 }

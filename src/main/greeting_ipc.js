@@ -18,7 +18,7 @@ const authProbe = `(() => {
             if (/^[1-9][0-9]{4,14}$/.test(self?.uin)) accounts.add(String(self.uin));
         }
     }
-    return accounts.size === 1 ? [...accounts][0] : "";
+    return accounts.size > 1 ? "conflict" : [...accounts][0] || "";
 })()`;
 
 function snapshot(book, task, issues = []) {
@@ -54,8 +54,14 @@ function install({ dataDir, bridge, scheduler, store, requireAccount }) {
     const manager = new Greetings({
         directory: path.join(dataDir, "greetings"), store, scheduler, account: () => bridge.getAuth().uin,
         liveAccount: async () => {
-            const win = bridge.getChatWindows().find(w => w.webContents.getURL().includes("#/main"));
-            return win?.webContents.executeJavaScript(authProbe).catch(() => "");
+            const windows = bridge.getChatWindows();
+            const win = windows.find(w => w.webContents.getURL().includes("#/main")) || windows[0];
+            if (!win) return "";
+            const current = await win.webContents.executeJavaScript(authProbe).catch(() => "");
+            if (current) return current;
+            // Some QQ versions nest authData under another store. Use the same live lookup as the voice plugin.
+            const { auth } = await bridge.probeMainWindowStore();
+            return auth?.uin || "";
         },
     });
     const timer = setInterval(() => manager.tick().catch(e => console.warn("[qq_broadcast] 祝福队列", e.message)), 500);
@@ -158,25 +164,27 @@ function install({ dataDir, bridge, scheduler, store, requireAccount }) {
             } else if (action === "check") {
                 issues.push(...await manager.validate(task));
             } else if (action === "one") {
-                issues.push(...await manager.sendOne(task, data.peer, () => confirm("立即发送",
-                    "现在发送给 " + row.name + " (" + row.peer + ")？",
+                issues.push(...await manager.sendOne(task, data.peer, () => confirm("确认试发",
+                    "现在试发给 " + row.name + " (" + row.peer + ")？",
                     [row.text && "文字 · " + row.text.slice(0, 120), row.image && "图片 · " + path.basename(row.image.path),
                         "语音 · " + row.voice.source + " " + row.voice.prepared.duration + " 秒",
                         row.merge ? "合并为一张卡片，会在本人会话留下素材记录。" : "按顺序逐条发送。",
-                        "这会真实发给该好友。本任务后续执行会跳过此人。"].filter(Boolean).join("\n"))));
+                        "这会真实发给该好友。试发不计入正式进度，正式执行时还会发送。"].filter(Boolean).join("\n"))));
             } else if (action === "arm" || action === "now") {
                 const now = action === "now";
-                const waiting = task.rows.filter(r => r.state === "待发送");
-                const merges = waiting.filter(r => r.merge).length;
-                const summary = waiting.slice(0, 5).map(r => r.name + " (" + r.peer + ")").join("、");
-                issues.push(...await manager.arm(task, () => confirm(now ? "立即执行" : "确认排期",
-                    (now ? "立即向 " : "按时段向 ") + waiting.length + " 位好友发送祝福？",
-                    summary + (waiting.length > 5 ? " 等" : "") + "\n" +
-                    (now ? "忽略原日期和截止时间，按发送间隔依次执行，重启后暂停。" :
-                        task.date + " " + task.start + " 至 " + (task.end < task.start ? "次日 " : "") + task.end +
-                        "（本机时间）。已进入时段将立即开始，截止后停止新增发送。") +
-                    "\n已提前处理的 " + (task.rows.length - waiting.length) + " 人不会重复发送。" +
-                    (merges ? "\n其中 " + merges + " 人使用合并卡片，会在本人会话保留素材。" : "")), now));
+                issues.push(...await manager.arm(task, waiting => {
+                    const merges = waiting.filter(r => r.merge).length;
+                    const missing = task.rows.filter(r => r.state === "待发送" && !r.voice).length;
+                    const summary = waiting.slice(0, 8).map(r => r.name + " (" + r.peer + ")").join("、");
+                    return confirm(now ? "确认立即执行" : "确认排期",
+                        (now ? "立即正式发送给 " : "按时段发送给 ") + waiting.length + " 位好友？",
+                        summary + (waiting.length > 8 ? " 等" : "") + "\n" +
+                        (now ? "本次仅发送已录音的待发好友，另有 " + missing + " 人未录音，留在草稿中。忽略原日期和截止时间，重启后暂停。" :
+                            task.date + " " + task.start + " 至 " + (task.end < task.start ? "次日 " : "") + task.end +
+                            "（本机时间）。已进入时段将立即开始，截止后停止新增发送。") +
+                        "\n试发过的好友也会正式收到消息。" +
+                        (merges ? "\n其中 " + merges + " 人使用合并卡片，会在本人会话保留素材。" : ""));
+                }, now));
             } else if (action === "copy") {
                 const [file] = await choose(win, "导入祝福文案", ["json"]);
                 if (file) {

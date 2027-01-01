@@ -73,7 +73,7 @@ test("one-time personal greetings preserve recipient bindings, recover conservat
     assert.equal(g.book("11111").length, 0);
 });
 
-test("sending one draft greeting preserves its receipt when the remaining greetings start immediately", async t => {
+test("repeatable trial leaves formal recipients intact and immediate runs leave unrecorded friends in the draft", async t => {
     const directory = await fs.mkdtemp(path.join(os.tmpdir(), "qq-greetings-one-"));
     t.after(async () => { delete globalThis.__qqVoiceV1; await fs.rm(directory, { recursive: true, force: true }); });
     globalThis.__qqVoiceV1 = { prepare: async () => {} };
@@ -81,7 +81,7 @@ test("sending one draft greeting preserves its receipt when the remaining greeti
     let now = timeWindow(range).from - 3600000;
     const account = "88888", sent = [];
     const contacts = ["10001", "10002"].map(peer => ({ peer, uid: "u_" + peer, name: "模拟好友", kind: "friend" }));
-    const store = { getContacts: () => ({ contacts }), getSettings: () => ({ minDelaySec: 1, maxDelaySec: 1, stopOnUncertain: true }) };
+    const store = { getContacts: () => ({ contacts }), getSettings: () => ({ minDelaySec: 0, maxDelaySec: 0, stopOnUncertain: true }) };
     const scheduler = new BroadcastScheduler({ store, getActiveAccount: () => account,
         sendMessage: async (kind, peer, part, uid, active) => {
             assert.ok(active());
@@ -100,11 +100,21 @@ test("sending one draft greeting preserves its receipt when the remaining greeti
     assert.deepEqual(sent, []);
     assert.equal(task.status, "draft");
     assert.equal(task.rows[0].state, "待发送");
+    const original = JSON.stringify(task);
     await manager.sendOne(task, "10001", async () => true);
-    assert.deepEqual(sent, [["10001", "10001.amr"]]);
+    await manager.sendOne(task, "10001", async () => true);
+    assert.deepEqual(sent, [["10001", "10001.amr"], ["10001", "10001.amr"]]);
+    assert.equal(JSON.stringify(task), original);
+    sent.length = 0;
+    await manager.arm(task, rows => {
+        assert.deepEqual(rows.map(r => r.peer), ["10001"]);
+        return true;
+    }, true);
+    await manager.tick();
     assert.equal(task.status, "draft");
     assert.equal(task.rows[0].state, "已受理");
     assert.equal(task.rows[1].state, "待发送");
+    assert.deepEqual(sent, [["10001", "10001.amr"]]);
 
     const remaining = path.join(directory, "10002.amr");
     await fs.writeFile(remaining, "mock");
