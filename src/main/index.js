@@ -7,6 +7,7 @@ const { BroadcastStore, parseMessages } = require("./store");
 const { NtBridge, RejectedError, nativeGroupCategoryFromRole } = require("./nt_bridge");
 const files = require("./attachments");
 const records = require("./chat_records");
+const stickers = require("./stickers");
 const { composeCard } = require("./compose_card");
 const { BroadcastScheduler } = require("./scheduler");
 const { importFromLegacyDb, defaultLegacyDbPath } = require("./importer");
@@ -233,12 +234,28 @@ ipcMain.handle("qq_broadcast:reportAuth", (event, info) => {
     });
 });
 
-ipcMain.handle("qq_broadcast:loadChats", async ({ sender }) => {
+function checkSettings(sender) {
     const url = new URL(sender.getURL());
     if (!["app:", "file:", "local:"].includes(url.protocol) || !url.hash.includes("setting")) {
-        throw new Error("请在 QQ 设置中的群发助手选择聊天记录。");
+        throw new Error("请在 QQ 设置中的群发助手选择内容。");
     }
-    return records.loadChats(sender, await requireAccount(), bridge.getChatWindows());
+}
+
+for (const action of ["listStickers", "previewSticker", "pickStickers"]) {
+    ipcMain.handle("qq_broadcast:" + action, async ({ sender }, input) => {
+        checkSettings(sender);
+        return stickers[action](sender, await requireAccount(), input);
+    });
+}
+
+ipcMain.handle("qq_broadcast:loadChats", async ({ sender }) => {
+    checkSettings(sender);
+    const account = await requireAccount();
+    return records.loadChats(sender, account, bridge.getChatWindows(), async () => {
+        if (bridge.sessionUid) return bridge.verifySessionAccount();
+        const { auth } = await bridge.probeMainWindowStore();
+        return auth?.uin && auth.uin === bridge.getAuth().uin ? auth.uin : "";
+    });
 });
 
 ipcMain.handle("qq_broadcast:selectRecords", async ({ sender }, { token, indices }) => {

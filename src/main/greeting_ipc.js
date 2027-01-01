@@ -59,7 +59,7 @@ function install({ dataDir, bridge, scheduler, store, requireAccount }) {
             if (!win) return "";
             const current = await win.webContents.executeJavaScript(authProbe).catch(() => "");
             if (current) return current;
-            // Some QQ versions nest authData under another store. Use the same live lookup as the voice plugin.
+            if (bridge.sessionUid) return bridge.verifySessionAccount();
             const { auth } = await bridge.probeMainWindowStore();
             return auth?.uin || "";
         },

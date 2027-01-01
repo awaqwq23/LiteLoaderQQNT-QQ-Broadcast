@@ -79,6 +79,19 @@ test("picture payload and native forwarding use the selected account, source and
         const { NtBridge } = require("../src/main/nt_bridge");
         bridge = new NtBridge();
     } finally { Module._load = load; }
+    // This QQ build can expose session identity to the main process without a renderer auth store.
+    bridge.sessionUid = "u_self";
+    bridge.auth = { uid: "u_self", uin: account };
+    bridge.getChatWindows = () => [windowFor("")];
+    bridge.fetchUserDetailMap = async () => new Map([["u_self", { uid: "u_self", uin: account }]]);
+    const verify = () => bridge.verifySessionAccount();
+    assert.equal((await records.loadChats({}, account, bridge.getChatWindows(), verify)).length, 1);
+    bridge.fetchUserDetailMap = async () => {
+        bridge.sessionUid = "u_another";
+        return new Map([["u_self", { uid: "u_self", uin: account }]]);
+    };
+    assert.equal(await verify(), "");
+    assert.deepEqual(await records.loadChats({}, account, bridge.getChatWindows(), verify), []);
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "qq-picture-"));
     t.after(() => fs.rm(dir, { recursive: true, force: true }));
     const input = path.join(dir, "image.gif");

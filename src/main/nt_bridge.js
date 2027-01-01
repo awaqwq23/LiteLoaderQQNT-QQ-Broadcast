@@ -287,6 +287,7 @@ class NtBridge {
         this.onContactsPassive = onContactsPassive || (() => {});
         this.onStatusNote = onStatusNote || (() => {});
         this.primaryWebContentsId = null;
+        this.sessionUid = "";
         this.auth = { uid: "", uin: "", nickName: "" };
         this.passiveGroups = new Map();
         this.passiveBuddyCategories = [];
@@ -309,7 +310,8 @@ class NtBridge {
                 const payload = args?.[2]?.payload || args?.[1]?.payload;
                 this.lastDiag.sessionInitPayloadKeys = payload ? Object.keys(payload) : [];
                 if (payload?.uid) {
-                    this.auth.uid = String(payload.uid);
+                    this.sessionUid = String(payload.uid);
+                    if (this.auth.uid !== this.sessionUid) this.auth = { uid: this.sessionUid, uin: "", nickName: "" };
                     if (payload.uin && /^[0-9]+$/.test(String(payload.uin))) {
                         this.auth.uin = String(payload.uin);
                     }
@@ -440,6 +442,15 @@ class NtBridge {
             }
         }
         return best;
+    }
+
+    async verifySessionAccount() {
+        // The QQ login event, not the renderer, supplies the session UID.
+        const uid = this.sessionUid;
+        if (!uid.startsWith("u_") || uid !== this.auth.uid || !this.getChatWindows().length) return "";
+        const profile = (await this.fetchUserDetailMap([uid])).get(uid);
+        if (!profile || profile.uid !== uid || this.sessionUid !== uid || this.auth.uid !== uid) return "";
+        return profile.uin === this.auth.uin ? profile.uin : "";
     }
 
     async ensureAuth() {
@@ -586,8 +597,10 @@ class NtBridge {
     async _resolveSelfUinIfNeeded() {
         if (!this.auth.uid || this.auth.uin) return;
         try {
-            const detailMap = await this.fetchUserDetailMap([this.auth.uid]);
-            const prof = detailMap.get(this.auth.uid) || detailMap.values().next().value;
+            const uid = this.auth.uid;
+            const detailMap = await this.fetchUserDetailMap([uid]);
+            if (uid !== this.auth.uid) return;
+            const prof = detailMap.get(uid);
             this.lastDiag.fetchSelfDetailResult = prof || { mapSize: detailMap.size };
             if (prof && prof.uin) {
                 this.auth.uin = prof.uin;

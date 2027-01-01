@@ -47,7 +47,8 @@ async function sendToSelf(bridge, uid, element, canSend, timeoutMs = 60000) {
 }
 
 async function composeCard(bridge, run, canSend) {
-    const { auth } = await bridge.probeMainWindowStore();
+    let { auth } = await bridge.probeMainWindowStore();
+    if (!auth?.uin && bridge.sessionUid && await bridge.verifySessionAccount() === run.account) auth = bridge.getAuth();
     if (auth?.uin !== run.account || !auth.uid?.startsWith("u_")) throw new Error("无法核实当前 QQ 本人会话。");
     const active = () => canSend() && bridge.getAuth().uid === auth.uid;
     const msgInfos = [];

@@ -681,3 +681,14 @@
 .qqg-help::backdrop { background: rgba(0,0,0,.34); }
 .qqg-help strong { font-size: 16px; }
 .qqg-help p { margin: 12px 0; }
+
+.qqb-picker-dialog { width: min(568px, 92vw); max-height: 88vh; overflow: auto; padding: 18px; border: 1px solid var(--qqb-border); border-radius: 12px; color: var(--qqb-text); background: var(--qqb-bg); font-size: 14px; }
+.qqb-picker-dialog::backdrop { background: #0006; }
+.qqb-picker { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; margin-top: 12px; }
+.qqb-picker .qqb-btn.primary { margin-left: auto; }
+.qqb-sticker-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(72px, 1fr)); gap: 7px; max-height: 53vh; overflow: auto; }
+.qqb-sticker { position: relative; aspect-ratio: 1; padding: 4px; border: 2px solid transparent; border-radius: 9px; background: var(--qqb-surface); cursor: pointer; }
+.qqb-sticker:hover { background: var(--qqb-surface-2); }
+.qqb-sticker[aria-pressed="true"] { border-color: var(--qqb-accent); }
+.qqb-sticker img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.qqb-sticker small { position: absolute; bottom: 2px; right: 2px; border-radius: 3px; font-size: 10px; background: #000a; color: white; padding: 1px 4px; }

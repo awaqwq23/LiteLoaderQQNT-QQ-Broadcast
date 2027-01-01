@@ -597,6 +597,7 @@ export const onSettingWindowCreated = async (view) => {
     // --- Tab 1: Compose & Send (with IME-safe persistent search & live partial updates) ---
     function label(m) {
         if (typeof m === "string") return m;
+        if (m.stickerName) return "[表情] " + m.stickerName;
         if (m.type === "forward") {
             return (m.msgInfos.length > 1 ? "[合并转发] " : "[转发] ") + m.title + " · " + m.msgInfos.length + " 条";
         }
@@ -626,11 +627,89 @@ export const onSettingWindowCreated = async (view) => {
         } catch (err) { setNotice("err", err.message); }
     }
 
+    function picker(title) {
+        const panel = el("div", { class: "qqb-picker" });
+        const box = el("dialog", { class: "qqb-picker-dialog", "aria-label": title },
+            el("div", { class: "qqb-row" }, el("strong", { style: "flex:1" }, title),
+                el("button", { class: "qqb-btn sm", onClick: () => box.close() }, "关闭")), panel);
+        box.addEventListener("close", () => box.remove(), { once: true });
+        root.append(box);
+        box.showModal();
+        return { panel, close: () => box.close(), open: () => box.open && box.isConnected };
+    }
+
+    function appendParts(form, parts) {
+        if (form.parts.length === 1 && form.parts[0] === "") form.parts.pop();
+        form.parts.push(...parts);
+        render();
+    }
+
+    async function chooseStickers(form) {
+        const { panel, close, open } = picker("我的 QQ 收藏表情");
+        panel.textContent = "正在读取本机收藏表情…";
+        let items;
+        try { items = await api.listStickers(); }
+        catch (err) { panel.textContent = err.message; return; }
+        if (!open()) return;
+        if (!items.length) {
+            panel.textContent = "本机还没有可用的收藏表情原图。请在 QQ 聊天里打开收藏表情后重试。";
+            return;
+        }
+        const selected = new Set();
+        const grid = el("div", { class: "qqb-sticker-grid" });
+        const count = el("span", { class: "qqb-muted" });
+        const pageSize = 30;
+        let page = 0;
+        const prev = el("button", { class: "qqb-btn sm", onClick: () => { page--; show(); } }, "上一页");
+        const next = el("button", { class: "qqb-btn sm", onClick: () => { page++; show(); } }, "下一页");
+        const submit = el("button", { class: "qqb-btn primary", disabled: true, onClick: async () => {
+            submit.disabled = true;
+            try {
+                const chosen = items.filter(i => selected.has(i.token));
+                const parts = await api.pickStickers(chosen.map(i => i.token));
+                if (!open()) return;
+                close();
+                appendParts(form, parts.map((part, i) => ({ ...part, stickerName: chosen[i].name })));
+            } catch (err) { panel.textContent = err.message; }
+        } }, "添加到消息");
+        function show() {
+            const total = Math.ceil(items.length / pageSize);
+            prev.disabled = page === 0;
+            next.disabled = page + 1 === total;
+            count.textContent = (page + 1) + " / " + total + " 页";
+            grid.replaceChildren(...items.slice(page * pageSize, (page + 1) * pageSize).map(item => {
+                const image = el("img", { alt: item.name });
+                const tile = el("button", { class: "qqb-sticker", title: item.name,
+                    "aria-pressed": selected.has(item.token), onClick: () => {
+                        if (selected.has(item.token)) selected.delete(item.token); else selected.add(item.token);
+                        tile.setAttribute("aria-pressed", selected.has(item.token));
+                        submit.disabled = !selected.size;
+                        submit.textContent = "添加到消息（" + selected.size + "）";
+                    } }, image, item.name.includes("GIF") && el("small", {}, "GIF"));
+                api.previewSticker(item.token).then(url => { image.src = url; })
+                    .catch(() => { tile.disabled = true; tile.title = "预览失败，请重新打开"; });
+                return tile;
+            }));
+            grid.scrollTop = 0;
+        }
+        panel.replaceChildren(el("div", { class: "qqb-muted" },
+            "本机 " + items.length + " 个收藏表情 · 可跨页多选，按图片发送。GIF 使用静态预览。"),
+            grid, el("div", { class: "qqb-row" }, prev, count, next, submit));
+        show();
+    }
+
     async function chooseRecords(form) {
+        const { panel, close, open } = picker("选取已打开会话的聊天记录");
+        const refresh = el("button", { class: "qqb-btn sm", onClick: () => { close(); chooseRecords(form); } }, "刷新会话");
+        panel.textContent = "正在读取已打开的会话…";
         let chats;
         try { chats = await api.loadChats(); }
-        catch (err) { return setNotice("err", err.message); }
-        if (!chats.length) return setNotice("err", "请先在 QQ 主窗口或独立聊天窗口打开会话，滚动到要转发的消息后再试。");
+        catch (err) { panel.replaceChildren(err.message, refresh); return; }
+        if (!open()) return;
+        if (!chats.length) {
+            panel.replaceChildren("请在 QQ 主窗口或独立窗口打开目标会话，滚动到需要的记录，再点刷新会话。", refresh);
+            return;
+        }
         const selected = new Set();
         const rows = el("div", { style: "max-height:42vh;overflow:auto;display:grid;gap:6px" });
         const submit = el("button", { class: "qqb-btn primary", disabled: true, onClick: async () => {
@@ -638,12 +717,11 @@ export const onSettingWindowCreated = async (view) => {
             try {
                 const token = chats[Number(source.value)].token;
                 const chosen = await api.selectRecords({ token, indices: [...selected] });
-                form.parts.push(chosen);
-                ui.modal = null;
-                render();
+                if (!open()) return;
+                close();
+                appendParts(form, [chosen]);
             } catch (err) {
-                ui.modal = null;
-                setNotice("err", err.message);
+                panel.replaceChildren(err.message, refresh);
             }
         } }, "请选择消息");
         const update = () => {
@@ -667,14 +745,10 @@ export const onSettingWindowCreated = async (view) => {
         }
         const source = el("select", { class: "qqb-select", onChange: showRows },
             ...chats.map((c, i) => el("option", { value: String(i) }, c.title + "（" + c.rows.length + " 条）")));
+        panel.replaceChildren(source, el("div", { class: "qqb-muted" },
+            "只列出会话已加载的消息。单选直接转发，多选按时间合并。"), rows,
+            el("div", { class: "qqb-row" }, refresh, submit));
         showRows();
-        ui.modal = {
-            title: "选取已打开会话的聊天记录",
-            bodyEl: el("div", { style: "display:grid;gap:10px" }, source,
-                el("div", { class: "qqb-muted" }, "只显示已加载的消息。勾选多条将按时间合并，单选可直接转发现有聊天记录卡片。"), rows),
-            actions: [el("button", { class: "qqb-btn", onClick: () => { ui.modal = null; render(); } }, "取消"), submit],
-        };
-        render();
         rows.scrollTop = rows.scrollHeight;
     }
 
@@ -763,6 +837,7 @@ export const onSettingWindowCreated = async (view) => {
                         }
                     } catch (err) { setNotice("err", err.message); }
                 } }, "＋ 添加文件"),
+                el("button", { class: "qqb-btn sm", onClick: () => chooseStickers(form) }, "＋ 收藏表情"),
                 el("button", { class: "qqb-btn sm", onClick: () => chooseRecords(form) }, "选聊天记录"),
                 form === ui && el("button", { class: "qqb-btn sm", onClick: importDraft }, "导入 JSON 草稿")
             ),

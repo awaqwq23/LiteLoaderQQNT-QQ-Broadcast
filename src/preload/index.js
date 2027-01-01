@@ -4,6 +4,9 @@ const { contextBridge, ipcRenderer } = require("electron");
 
 contextBridge.exposeInMainWorld("qq_broadcast", {
     greeting: (action, payload) => ipcRenderer.invoke("qq_broadcast:greeting", action, payload),
+    listStickers: () => ipcRenderer.invoke("qq_broadcast:listStickers"),
+    previewSticker: token => ipcRenderer.invoke("qq_broadcast:previewSticker", token),
+    pickStickers: tokens => ipcRenderer.invoke("qq_broadcast:pickStickers", tokens),
     loadChats: () => ipcRenderer.invoke("qq_broadcast:loadChats"),
     selectRecords: payload => ipcRenderer.invoke("qq_broadcast:selectRecords", payload),
     pickAttachments: () => ipcRenderer.invoke("qq_broadcast:pickAttachments"),
