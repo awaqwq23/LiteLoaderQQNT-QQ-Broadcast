@@ -334,6 +334,7 @@ export const onSettingWindowCreated = async (view) => {
         modal: null,
     };
 
+    let greetings;
     const root = el("div", { class: "qqb-root" });
     view.innerHTML = "";
     view.appendChild(root);
@@ -1899,6 +1900,7 @@ export const onSettingWindowCreated = async (view) => {
 
         const tabs = [
             ["compose", "群发消息"],
+            ["greetings", "专属祝福"],
             ["lists", `收件名单 (${(s?.lists || []).length})`],
             ["tasks", `定时任务 (${(s?.tasks || []).length})`],
             ["history", `发送记录 (${(s?.history || []).length})`],
@@ -1925,7 +1927,24 @@ export const onSettingWindowCreated = async (view) => {
             )
         );
 
-        if (ui.tab === "compose") root.appendChild(renderComposeTab());
+        if (greetings && (ui.tab !== "greetings" || greetings.account !== auth.uin)) {
+            greetings.leave();
+            greetings = null;
+        }
+        if (ui.tab === "greetings") {
+            if (!auth.uin) root.appendChild(el("div", { class: "qqb-empty" }, "请登录 QQ 并刷新通讯录。"));
+            else if (greetings) root.appendChild(greetings.host);
+            else {
+                const loading = el("div", { class: "qqb-muted" }, "正在打开专属祝福…");
+                root.appendChild(loading);
+                import("local:///" + pluginPath + "/src/renderer/greetings.js").then(({ greetingPanel }) => {
+                    if (!root.contains(loading) || ui.tab !== "greetings" || ui.state.auth.uin !== auth.uin) return;
+                    greetings = greetingPanel({ api, el, state: () => ui.state });
+                    loading.replaceWith(greetings.host);
+                }).catch(err => { loading.textContent = "无法打开专属祝福：" + err.message; });
+            }
+        }
+        else if (ui.tab === "compose") root.appendChild(renderComposeTab());
         else if (ui.tab === "lists") root.appendChild(renderListsTab());
         else if (ui.tab === "tasks") root.appendChild(renderTasksTab());
         else if (ui.tab === "history") root.appendChild(renderHistoryTab());

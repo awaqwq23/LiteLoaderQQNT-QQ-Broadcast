@@ -641,3 +641,25 @@
     color: #ffffff;
     font-weight: 600;
 }
+
+.qqg { display: grid; gap: 12px; min-width: 0; }
+.qqg .qqb-card { min-width: 0; }
+.qqg-dates { display: grid; grid-template-columns: minmax(120px, 2fr) 145px 110px 110px; gap: 8px; }
+.qqg-dates input { margin-top: 5px; color-scheme: light dark; }
+.qqg-grid { display: grid; grid-template-columns: minmax(180px, 2fr) minmax(250px, 3fr); gap: 12px; align-items: start; }
+.qqg-list { max-height: 310px; overflow: auto; display: flex; flex-direction: column; gap: 4px; position: relative; }
+.qqg-list label { padding: 6px; }
+.qqg-list label:hover, .qqg-person:hover { background: var(--qqb-surface-2); }
+.qqg-person { display: flex; align-items: center; gap: 6px; justify-content: space-between; padding: 8px; color: inherit; border-radius: 8px; text-align: left; background: transparent; border: 1px solid transparent; cursor: pointer; font-size: 13px; }
+.qqg-person.selected { border-color: var(--qqb-accent); background: var(--qqb-surface-2); }
+.qqg-person span:first-child { overflow-wrap: anywhere; }
+.qqg-person small { display: block; }
+.qqg-person small, .qqg-person span:last-child { font-size: 12px; color: var(--qqb-subtext); white-space: nowrap; }
+.qqg-issues { max-height: 145px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; border-left: 3px solid var(--qqb-warn); padding-left: 10px; }
+.qqg-time { font-variant-numeric: tabular-nums; color: var(--qqb-danger); }
+@media (max-width: 760px) {
+    .qqg-dates { grid-template-columns: 1fr 1fr; }
+    .qqg-grid { grid-template-columns: 1fr; }
+    .qqg-grid .qqg-list { max-height: 170px; }
+}
+.qqg .qqg-review { text-align: left; white-space: pre-wrap; overflow-wrap: anywhere; flex-shrink: 0; }

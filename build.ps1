@@ -11,7 +11,7 @@ try {
     if ($exe -ne (Join-Path $PSScriptRoot 'qq_voice\bin\ffmpeg.exe')) {
         Copy-Item -LiteralPath $exe -Destination qq_voice/bin/ffmpeg.exe -Force
     }
-    node --test tests/codec.test.cjs tests/attachments.test.cjs
+    node --test tests/codec.test.cjs tests/attachments.test.cjs tests/greetings.test.cjs
     if ($LASTEXITCODE) { throw "Plugin checks failed" }
     Compress-Archive -Path src,manifest.json,icon.svg,LICENSE -DestinationPath dist/qq_broadcast.zip -Force
     Compress-Archive -Path qq_voice/src,qq_voice/bin,qq_voice/node_modules,qq_voice/manifest.json,qq_voice/icon.svg,qq_voice/cli.cjs,qq_voice/package*.json,LICENSE -DestinationPath dist/qq_voice.zip -Force

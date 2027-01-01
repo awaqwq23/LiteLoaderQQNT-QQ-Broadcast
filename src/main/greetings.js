@@ -1,0 +1,254 @@
+"use strict";
+
+const fs = require("node:fs");
+const path = require("node:path");
+const { randomUUID } = require("node:crypto");
+const { randomDelayMs } = require("./scheduler");
+const files = require("./attachments");
+
+function timeWindow({ date, start, end }) {
+    if (!/^\d{4}-\d\d-\d\d$/.test(date) || ![start, end].every(s => /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(s)) || start === end) {
+        throw new Error("请选择日期和不同的起止时间。");
+    }
+    const a = new Date(date + "T" + start), b = new Date(date + "T" + end);
+    if (!Number.isFinite(+a) || !Number.isFinite(+b) || a.getDate() !== Number(date.slice(-2))) throw new Error("日期无效。");
+    if (end < start) b.setDate(b.getDate() + 1);
+    return { from: +a, until: +b };
+}
+
+function content(row) {
+    return [row.text, row.image, row.voice].filter(Boolean);
+}
+
+function pending(row) {
+    return row.state === "待发送";
+}
+
+function planImport(paths, rows) {
+    const byPeer = new Map(), issues = [], matches = [];
+    for (const filename of paths) {
+        const name = path.basename(filename);
+        const peer = /^([1-9]\d{4,14})(?=[_. -])/.exec(name)?.[1];
+        if (!peer || !/\.(wav|m4a|mp3|ogg|opus|aac|amr|silk|flac|webm|wma|mp4)$/i.test(name)) {
+            issues.push(name + " · 文件名或格式不匹配"); continue;
+        }
+        if (!byPeer.has(peer)) byPeer.set(peer, []);
+        byPeer.get(peer).push(filename);
+    }
+    for (const [peer, inputs] of byPeer) {
+        const row = rows.find(r => r.peer === peer);
+        if (!row) issues.push(peer + " · 未在名单中");
+        else if (inputs.length !== 1) issues.push(peer + " · 多个录音，已跳过");
+        else if (row.voice) issues.push(peer + " · 已有录音，未覆盖");
+        else matches.push({ row, input: inputs[0] });
+    }
+    return { matches, issues };
+}
+
+class Greetings {
+    constructor({ directory, store, scheduler, account, liveAccount, now = Date.now }) {
+        Object.assign(this, { directory, store, scheduler, account, liveAccount, now });
+        this.books = new Map();
+        this.nextAt = 0;
+        this.busy = false;
+    }
+
+    folder(task) {
+        return path.join(this.directory, task.account, task.id);
+    }
+
+    book(account) {
+        if (!/^[1-9]\d{4,14}$/.test(account)) throw new Error("请登录 QQ 后再打开专属祝福。");
+        if (this.books.has(account)) return this.books.get(account);
+        const base = path.join(this.directory, account);
+        const tasks = [];
+        if (fs.existsSync(base)) {
+            for (const id of fs.readdirSync(base)) {
+                if (!/^[a-f0-9-]{36}$/.test(id)) continue;
+                const file = path.join(base, id, "task.json");
+                if (!fs.existsSync(file)) continue;
+                const task = JSON.parse(fs.readFileSync(file, "utf8"));
+                if (task.id !== id || task.account !== account) throw new Error("任务账号不匹配。");
+                let recovered = false;
+                task.preflight = false;
+                for (const row of task.rows) {
+                    if (row.state === "发送中") {
+                        row.state = "结果未知";
+                        row.detail = "发送中断，需人工核实，不自动重发。";
+                        recovered = true;
+                    }
+                }
+                if (recovered) this.save(task);
+                tasks.push(task);
+            }
+        }
+        tasks.sort((a, b) => b.created - a.created);
+        this.books.set(account, tasks);
+        return tasks;
+    }
+
+    save(task) {
+        const dir = this.folder(task);
+        fs.mkdirSync(dir, { recursive: true });
+        task.revision++;
+        const file = path.join(dir, "task.json");
+        fs.writeFileSync(file + ".tmp", JSON.stringify(task));
+        fs.renameSync(file + ".tmp", file);
+    }
+
+    create(account) {
+        const now = new Date(this.now());
+        now.setDate(now.getDate() + 1);
+        const date = [now.getFullYear(), String(now.getMonth() + 1).padStart(2, "0"), String(now.getDate()).padStart(2, "0")].join("-");
+        const task = { id: randomUUID(), account, name: "专属祝福", date, start: "09:00", end: "10:00",
+            created: this.now(), status: "draft", revision: 0, rows: [] };
+        const book = this.book(account);
+        this.save(task);
+        book.unshift(task);
+        return task;
+    }
+
+    edit(task, input) {
+        if (task.status !== "draft") throw new Error("只有草稿可以修改。");
+        const friends = new Map(this.store.getContacts(task.account).contacts.filter(c => c.kind === "friend").map(c => [c.peer, c]));
+        const existing = new Map(task.rows.map(row => [row.peer, row]));
+        const seen = new Set();
+        const rows = input.rows.map(item => {
+            const friend = friends.get(item.peer);
+            if (!friend || seen.has(item.peer)) throw new Error("存在重复或未知好友，请刷新通讯录。");
+            seen.add(item.peer);
+            const old = existing.get(item.peer);
+            if (old?.uid && friend.uid && old.uid !== friend.uid) throw new Error("好友身份变更，请重新核实：" + item.peer);
+            return { ...old, peer: friend.peer, name: friend.name, uid: friend.uid || old?.uid || "",
+                priority: Boolean(item.priority), merge: Boolean(item.merge), text: String(item.text || "").trim(),
+                state: "待发送", next: 0, detail: "" };
+        });
+        Object.assign(task, { name: String(input.name || "").trim() || "专属祝福", date: String(input.date),
+            start: String(input.start), end: String(input.end), rows });
+        this.save(task);
+    }
+
+    async validate(task) {
+        const issues = [];
+        const friends = new Map(this.store.getContacts(task.account).contacts.filter(c => c.kind === "friend").map(c => [c.peer, c]));
+        if (!task.rows.length) issues.push("请先选择好友。");
+        if (!globalThis.__qqVoiceV1?.prepare) issues.push("请启用 QQ 语音助手。");
+        const ids = new Set();
+        for (const row of task.rows.filter(pending)) {
+            const friend = friends.get(row.peer);
+            const prefix = row.name + " (" + row.peer + ") · ";
+            if (!friend || !row.uid?.startsWith("u_") || friend.uid !== row.uid || ids.has(row.uid)) {
+                issues.push(prefix + "好友身份缺失、变化或重复，请刷新通讯录。");
+            }
+            ids.add(row.uid);
+            if (!row.voice) issues.push(prefix + "缺少专属录音");
+            if (row.merge && content(row).length < 2) issues.push(prefix + "合并需要额外文字或图片");
+            for (const media of [row.voice, row.image].filter(Boolean)) {
+                try { await files.verify(media); }
+                catch (err) { issues.push(prefix + err.message); }
+            }
+        }
+        return issues;
+    }
+
+    async arm(task, confirm) {
+        if (task.status !== "draft") throw new Error("任务已排期。");
+        const window = timeWindow(task);
+        if (window.until <= this.now()) throw new Error("发送窗口已经结束，请修改日期或时间。");
+        const revision = task.revision;
+        const issues = await this.validate(task);
+        if (issues.length) return issues;
+        if (!await confirm()) return ["已取消，仍为草稿。"];
+        if (task.revision !== revision || this.account() !== task.account || window.until <= this.now()) throw new Error("任务或登录状态已变化，请重新核对。");
+        Object.assign(task, window, { status: "armed", preflight: false, note: "" });
+        this.save(task);
+        return [];
+    }
+
+    change(task, action) {
+        if (action === "pause" && task.status === "armed") task.status = "paused";
+        else if (action === "resume" && task.status === "paused" && this.now() < task.until) {
+            task.status = "armed"; task.note = ""; task.preflight = false;
+        } else if (action === "edit" && ["paused", "armed"].includes(task.status)
+            && !task.rows.some(r => !pending(r) || r.next)) {
+            task.status = "draft"; task.note = "";
+        } else if (action === "stop" && ["armed", "paused"].includes(task.status)) {
+            task.status = "stopped";
+            for (const row of task.rows.filter(pending)) row.state = "已停止";
+        } else throw new Error("任务状态已变化，无法进行此操作。");
+        this.save(task);
+    }
+
+    async tick() {
+        const account = this.account();
+        if (this.busy || !account) return;
+        this.busy = true;
+        try {
+            const now = this.now();
+            const tasks = this.book(account).filter(t => ["armed", "paused"].includes(t.status)).sort((a, b) => a.until - b.until);
+            for (const task of tasks) {
+                if (now >= task.until) {
+                    task.status = "expired";
+                    for (const row of task.rows.filter(pending)) row.state = "已截止";
+                    this.save(task);
+                } else if (task.status === "armed" && !task.preflight && now >= task.from - 15 * 60000) {
+                    const rev = task.revision;
+                    const issues = await this.validate(task);
+                    if (rev !== task.revision) continue;
+                    if (issues.length) {
+                        task.status = "paused";
+                        task.note = issues.slice(0, 3).join("\n");
+                    } else task.preflight = true;
+                    this.save(task);
+                }
+            }
+            if (now < this.nextAt || this.scheduler.getStatus().running) return;
+            const task = tasks.find(t => t.status === "armed" && t.preflight && now >= t.from && now >= (t.nextAt || 0));
+            if (!task) return;
+            await this.scheduler.runWhenIdle(() => this.deliver(task));
+        } finally { this.busy = false; }
+    }
+
+    async deliver(task) {
+        const active = () => task.status === "armed" && this.account() === task.account
+            && this.now() >= task.from && this.now() < task.until;
+        if (!active()) return;
+        const row = task.rows.find(r => pending(r) && r.next > 0) || task.rows.find(r => pending(r) && r.priority) || task.rows.find(pending);
+        if (!row) { task.status = "done"; this.save(task); return; }
+        if (await this.liveAccount() !== task.account) {
+            if (active() && !task.note) {
+                task.note = "正在等待当前账号的 QQ 主窗口，暂不发送。";
+                this.save(task);
+            }
+            return;
+        }
+        if (!active()) return;
+        task.note = "";
+        const settings = this.store.getSettings();
+        const messages = content(row);
+        row.state = "发送中";
+        this.save(task); // Crash after this point must never automatically replay an uncertain delivery.
+        try {
+            const message = row.merge
+                ? await this.scheduler.prepareCard({ account: task.account, messages }, active)
+                : messages[row.next];
+            if (!active()) throw new Error("任务暂停或时间已截止。");
+            const detail = await this.scheduler.sendMessage("friend", row.peer, message, row.uid, active);
+            row.next = row.merge ? messages.length : row.next + 1;
+            row.state = row.next === messages.length ? "已受理" : task.status === "stopped" ? "已停止" : "待发送";
+            row.detail = detail;
+        } catch (err) {
+            row.state = this.scheduler.RejectedError && err instanceof this.scheduler.RejectedError ? "失败" : "结果未知";
+            row.detail = err.message;
+            if (row.state === "结果未知" && settings.stopOnUncertain && task.status === "armed") {
+                task.status = "paused";
+                task.note = "回执不明，已暂停。核实后继续将跳过该好友。";
+            }
+        }
+        this.nextAt = task.nextAt = this.now() + randomDelayMs(settings.minDelaySec, settings.maxDelaySec);
+        if (task.status === "armed" && !task.rows.some(pending)) task.status = "done";
+        this.save(task);
+    }
+}
+
+module.exports = { Greetings, timeWindow, content, planImport };

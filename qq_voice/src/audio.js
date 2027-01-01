@@ -49,7 +49,15 @@ function createVoiceService(directory) {
         }
     }
 
-    return { prepare, cleanup };
+    async function preview(input) {
+        await fs.mkdir(directory, { recursive: true });
+        const output = path.join(directory, randomUUID() + ".wav");
+        try {
+            await exportAudio(input, output);
+            return await fs.readFile(output);
+        } finally { await fs.unlink(output).catch(() => {}); }
+    }
+    return { prepare, cleanup, preview };
 }
 
 async function saveAudio(input, output) {

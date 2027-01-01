@@ -9,7 +9,7 @@ const { createVoiceService, saveAudio } = require("./audio");
 const outbox = path.join(LiteLoader.plugins.qq_voice.path.data, "outbox");
 const service = createVoiceService(outbox);
 const bridge = new NtBridge();
-globalThis.__qqVoiceV1 = Object.freeze({ prepare: service.prepare });
+globalThis.__qqVoiceV1 = Object.freeze({ prepare: service.prepare, preview: service.preview });
 service.cleanup().catch(err => console.warn("[qq_voice]", err.message));
 
 const formats = ["mp4", "m4a", "mp3", "wav", "silk"];

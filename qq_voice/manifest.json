@@ -4,7 +4,7 @@
   "name": "QQ 语音助手",
   "slug": "qq_voice",
   "description": "导出聊天语音，将本机音频作为语音发送给好友或群聊。支持 QQ 群发助手。",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "icon": "./icon.svg",
   "authors": [
     {

@@ -116,18 +116,24 @@ class BroadcastScheduler {
         });
     }
 
-    async _drain() {
+    runWhenIdle(job) {
+        return this._drain(job);
+    }
+
+    async _drain(job) {
         if (this._running) return;
         this._running = true;
         try {
+            if (job) await job();
             while (this._queue.length > 0) {
                 const { account, runId } = this._queue.shift();
                 await this._deliverRun(account, runId);
             }
         } finally {
             this._running = false;
+            const notify = !job || this._activeRun;
             this._activeRun = null;
-            this.onStateChanged({ type: "idle" });
+            if (notify) this.onStateChanged({ type: "idle" });
         }
     }
 

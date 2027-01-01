@@ -67,6 +67,9 @@ async function collectParts(sender, account, parts) {
 async function element(file, bridge) {
     await verify(file);
     if (file.type === "image") return bridge.preparePicture(file.path);
+    if (file.type === "voice" && file.prepared) {
+        return { elementType: 4, elementId: "", pttElement: { ...file.prepared, filePath: file.path, fileName: path.basename(file.path) } };
+    }
     if (file.type === "voice") return globalThis.__qqVoiceV1.prepare(file.path);
     return {
         elementType: 3, elementId: "",
@@ -112,4 +115,4 @@ async function readDraft(filename, account, lists, contacts) {
         order: draft.parts ? order : undefined, merge: draft.merge === true };
 }
 
-module.exports = { grant, describe, collect, collectParts, element, readDraft };
+module.exports = { grant, describe, verify, collect, collectParts, element, readDraft };
