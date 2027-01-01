@@ -2,7 +2,7 @@
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const { randomUUID } = require("node:crypto");
-const { BrowserWindow, dialog, ipcMain } = require("electron");
+const { BrowserWindow, dialog, ipcMain, shell } = require("electron");
 const { Greetings, planImport } = require("./greetings");
 const files = require("./attachments");
 
@@ -22,12 +22,13 @@ const authProbe = `(() => {
 })()`;
 
 function snapshot(book, task, issues = []) {
-    const tasks = book.map(({ id, name, status, date, start, end }) => ({ id, name, status, date, start, end }));
+    const tasks = book.map(({ id, name, status, date, immediate }) => ({ id, name, status, date, immediate }));
     if (!task) return { tasks, issues };
     const rows = task.rows.map(({ uid, voice, image, ...row }) => ({
         ...row, duration: voice?.prepared?.duration, voice: voice?.source || "", image: image ? path.basename(image.path) : "",
     }));
-    return { tasks, task: { ...task, rows }, issues };
+    const { removed, ...visible } = task;
+    return { tasks, task: { ...visible, rows }, issues };
 }
 
 async function choose(win, title, extensions, multiple = false) {
@@ -74,6 +75,18 @@ function install({ dataDir, bridge, scheduler, store, requireAccount }) {
         if (action === "create") return snapshot(book, manager.create(account));
         if (!task || task.id !== data.id) throw new Error("请选择一份任务。");
         const win = BrowserWindow.fromWebContents(sender);
+        if (locked.has(task.id)) throw new Error("正在处理，请稍候。");
+        async function confirm(label, message, detail) {
+            const answer = await dialog.showMessageBox(win, {
+                type: "question", buttons: ["取消", label], defaultId: 0, cancelId: 0, message,
+                detail: "账号 " + account + " · " + task.name + "\n" + detail,
+            });
+            if (answer.response !== 1) return false;
+            if (manager.account() !== account || data.revision !== task.revision || !book.includes(task)) {
+                throw new Error("任务或登录账号已变化，请重新载入后核对。");
+            }
+            return true;
+        }
         if (["pause", "resume", "stop", "edit"].includes(action)) {
             if (action === "stop") {
                 const answer = await dialog.showMessageBox(win, {
@@ -82,6 +95,9 @@ function install({ dataDir, bridge, scheduler, store, requireAccount }) {
                     detail: "已提交给 QQ 的内容不会撤回，终止后不能继续。",
                 });
                 if (answer.response !== 1) return snapshot(book, task);
+                if (!book.includes(task) || locked.has(task.id) || manager.account() !== account) {
+                    throw new Error("任务或账号已变化，请重新载入。");
+                }
             }
             manager.change(task, action);
             return snapshot(book, task);
@@ -97,35 +113,70 @@ function install({ dataDir, bridge, scheduler, store, requireAccount }) {
                 title: "导出文案表（包含好友名称和 QQ 号）", defaultPath: "祝福文案.json", filters: [{ name: "JSON", extensions: ["json"] }],
             });
             if (filePath) {
-                const greetings = task.rows.map(({ peer, name, text, priority, merge }) => ({ peer, name, text, priority, merge }));
+                const greetings = task.rows.filter(r => r.state === "待发送").map(({ peer, name, text, priority, merge }) => ({ peer, name, text, priority, merge }));
                 await fs.writeFile(filePath, JSON.stringify({ version: 1, greetings }, null, 2), { flag: "wx" });
             }
             return snapshot(book, task);
         }
-        if (task.status !== "draft" || task.revision !== data.revision) throw new Error("任务已变化，请重新载入。");
-        if (locked.has(task.id)) throw new Error("正在保存，请稍候。");
+        if (task.revision !== data.revision) throw new Error("任务已变化，请重新载入。");
+        if (!["delete", "now"].includes(action) && task.status !== "draft") throw new Error("只有草稿可以修改。");
         locked.add(task.id);
         const issues = [];
         const dir = manager.folder(task);
         try {
-            if (action === "save") {
+            if (action === "delete") {
+                if (task.status === "armed" || task.rows.some(r => r.state === "发送中")) throw new Error("请先暂停任务，等待当前发送结束。");
+                if (!await confirm("删除祝福", "删除「" + task.name + "」？",
+                    "任务及其录音副本将移到回收站。原始文件不受影响，已发消息不会撤回。")) return snapshot(book, task);
+                // A paused task can reach its deadline while the OS is moving the folder.
+                const index = book.indexOf(task);
+                book.splice(index, 1);
+                try { await shell.trashItem(dir); }
+                catch (error) { book.splice(index, 0, task); throw error; }
+                return snapshot(book, book[0]);
+            } else if (action === "save") {
                 manager.edit(task, data);
+            } else if (action === "saveDraft") {
+                if (!await confirm("保存草稿", "保存当前祝福任务？",
+                    task.rows.length + " 位好友。仅保存到本机，不会发送。编辑时的自动保存仍然有效。")) {
+                    return snapshot(book, task, ["已取消手动保存，自动保存的草稿仍保留。"]);
+                }
+                manager.save(task);
+            } else if (action === "members") {
+                const keep = new Set(data.peers);
+                const removed = task.rows.filter(r => !keep.has(r.peer));
+                if (removed.length) {
+                    const names = removed.slice(0, 6).map(r => r.name + " (" + r.peer + ")").join("、");
+                    if (!await confirm("确认移除", "从本任务移除 " + removed.length + " 位好友？",
+                        names + (removed.length > 6 ? " 等" : "") + "\n仅更改本任务，重新加入可恢复录音、文案和发送记录。")) {
+                        return snapshot(book, task, ["已取消名单更改。"]);
+                    }
+                }
+                const existing = new Map(task.rows.map(r => [r.peer, r]));
+                const rows = [...keep].map(peer => existing.get(peer) || { peer });
+                manager.edit(task, { ...task, rows });
             } else if (action === "check") {
                 issues.push(...await manager.validate(task));
-            } else if (action === "arm") {
-                const result = await manager.arm(task, async () => {
-                    const merges = task.rows.filter(r => r.merge).length;
-                    const answer = await dialog.showMessageBox(win, {
-                        type: "question", buttons: ["取消", "确认排期"], defaultId: 0, cancelId: 0,
-                        message: "允许 QQ 在指定时段自动私聊 " + task.rows.length + " 位好友？",
-                        detail: "发送账号 " + account + "\n" + task.name + " · " + task.date + " " + task.start + " 至 " +
-                            (task.end < task.start ? "次日 " : "") + task.end + "（本机时间）\n" +
-                            "每人只发送绑定的内容，已进入时段的任务将立即开始。截止后停止新增发送。" +
-                            (merges ? "\n其中 " + merges + " 人使用合并卡片，会先把各自内容发到本人会话并保留记录。" : ""),
-                    });
-                    return answer.response === 1;
-                });
-                issues.push(...result);
+            } else if (action === "one") {
+                issues.push(...await manager.sendOne(task, data.peer, () => confirm("立即发送",
+                    "现在发送给 " + row.name + " (" + row.peer + ")？",
+                    [row.text && "文字 · " + row.text.slice(0, 120), row.image && "图片 · " + path.basename(row.image.path),
+                        "语音 · " + row.voice.source + " " + row.voice.prepared.duration + " 秒",
+                        row.merge ? "合并为一张卡片，会在本人会话留下素材记录。" : "按顺序逐条发送。",
+                        "这会真实发给该好友。本任务后续执行会跳过此人。"].filter(Boolean).join("\n"))));
+            } else if (action === "arm" || action === "now") {
+                const now = action === "now";
+                const waiting = task.rows.filter(r => r.state === "待发送");
+                const merges = waiting.filter(r => r.merge).length;
+                const summary = waiting.slice(0, 5).map(r => r.name + " (" + r.peer + ")").join("、");
+                issues.push(...await manager.arm(task, () => confirm(now ? "立即执行" : "确认排期",
+                    (now ? "立即向 " : "按时段向 ") + waiting.length + " 位好友发送祝福？",
+                    summary + (waiting.length > 5 ? " 等" : "") + "\n" +
+                    (now ? "忽略原日期和截止时间，按发送间隔依次执行，重启后暂停。" :
+                        task.date + " " + task.start + " 至 " + (task.end < task.start ? "次日 " : "") + task.end +
+                        "（本机时间）。已进入时段将立即开始，截止后停止新增发送。") +
+                    "\n已提前处理的 " + (task.rows.length - waiting.length) + " 人不会重复发送。" +
+                    (merges ? "\n其中 " + merges + " 人使用合并卡片，会在本人会话保留素材。" : "")), now));
             } else if (action === "copy") {
                 const [file] = await choose(win, "导入祝福文案", ["json"]);
                 if (file) {
@@ -135,7 +186,7 @@ function install({ dataDir, bridge, scheduler, store, requireAccount }) {
                     const edits = new Map();
                     for (const item of input.greetings) {
                         const target = task.rows.find(r => r.peer === item.peer);
-                        if (!target || edits.has(target) || typeof item.text !== "string") throw new Error("QQ 号重复、未选中或文案无效，已取消整次导入。");
+                        if (!target || target.state !== "待发送" || edits.has(target) || typeof item.text !== "string") throw new Error("QQ 号重复、不在待发送名单或文案无效，已取消整次导入。");
                         edits.set(target, item);
                     }
                     for (const [target, item] of edits) {
@@ -167,7 +218,7 @@ function install({ dataDir, bridge, scheduler, store, requireAccount }) {
                 if (count) manager.save(task);
                 issues.unshift("已导入 " + count + " 份，尚缺 " + task.rows.filter(r => !r.voice).length + " 份。");
             } else {
-                if (!row) throw new Error("请先选择好友。");
+                if (!row || row.state !== "待发送") throw new Error("请先选中待发送的好友。");
                 if (action === "record") {
                     if (!(data.bytes instanceof Uint8Array) || !data.bytes.length || data.bytes.length > 16 * 1024 * 1024) {
                         throw new Error("录音为空或过大。");

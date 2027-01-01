@@ -4,7 +4,7 @@
     "name": "QQ 群发助手",
     "slug": "qq_broadcast",
     "description": "支持专属祝福、逐人录音、一次性定时、图片与文件、合并转发和 JSON 草稿。",
-    "version": "1.5.1",
+    "version": "1.6.0",
     "icon": "./icon.svg",
     "authors": [
         {

@@ -72,3 +72,53 @@ test("one-time personal greetings preserve recipient bindings, recover conservat
     assert.equal(sent.length, 3);
     assert.equal(g.book("11111").length, 0);
 });
+
+test("sending one draft greeting preserves its receipt when the remaining greetings start immediately", async t => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "qq-greetings-one-"));
+    t.after(async () => { delete globalThis.__qqVoiceV1; await fs.rm(directory, { recursive: true, force: true }); });
+    globalThis.__qqVoiceV1 = { prepare: async () => {} };
+    const range = { date: "2028-05-16", start: "09:00", end: "10:00" };
+    let now = timeWindow(range).from - 3600000;
+    const account = "88888", sent = [];
+    const contacts = ["10001", "10002"].map(peer => ({ peer, uid: "u_" + peer, name: "模拟好友", kind: "friend" }));
+    const store = { getContacts: () => ({ contacts }), getSettings: () => ({ minDelaySec: 1, maxDelaySec: 1, stopOnUncertain: true }) };
+    const scheduler = new BroadcastScheduler({ store, getActiveAccount: () => account,
+        sendMessage: async (kind, peer, part, uid, active) => {
+            assert.ok(active());
+            sent.push([peer, path.basename(part.path)]);
+            return "mock";
+        } });
+    const manager = new Greetings({ directory, store, scheduler, account: () => account, liveAccount: async () => account, now: () => now });
+    const task = manager.create(account);
+    const input = { ...range, rows: contacts };
+    manager.edit(task, input);
+    const recording = path.join(directory, "10001.amr");
+    await fs.writeFile(recording, "mock");
+    task.rows[0].voice = await describe(recording, "voice");
+
+    await manager.sendOne(task, "10001", async () => false);
+    assert.deepEqual(sent, []);
+    assert.equal(task.status, "draft");
+    assert.equal(task.rows[0].state, "待发送");
+    await manager.sendOne(task, "10001", async () => true);
+    assert.deepEqual(sent, [["10001", "10001.amr"]]);
+    assert.equal(task.status, "draft");
+    assert.equal(task.rows[0].state, "已受理");
+    assert.equal(task.rows[1].state, "待发送");
+
+    const remaining = path.join(directory, "10002.amr");
+    await fs.writeFile(remaining, "mock");
+    task.rows[1].voice = await describe(remaining, "voice");
+    manager.edit(task, { ...input, rows: [] });
+    manager.edit(task, input);
+    assert.equal(task.rows[0].state, "已受理");
+    assert.equal(task.rows[1].voice.path, remaining);
+    await manager.arm(task, async () => true, true);
+    now += 1000;
+    await manager.tick();
+    now += 1000;
+    await manager.tick();
+    assert.deepEqual(sent, [["10001", "10001.amr"], ["10002", "10002.amr"]]);
+    assert.ok(task.rows.every(row => row.state === "已受理"));
+    assert.equal(task.status, "done");
+});

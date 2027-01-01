@@ -71,6 +71,11 @@ class Greetings {
                 if (task.id !== id || task.account !== account) throw new Error("任务账号不匹配。");
                 let recovered = false;
                 task.preflight = false;
+                if (task.immediate && task.status === "armed") {
+                    task.status = "paused";
+                    task.note = "立即执行的任务已中断，核对后可继续未发部分。";
+                    recovered = true;
+                }
                 for (const row of task.rows) {
                     if (row.state === "发送中") {
                         row.state = "结果未知";
@@ -112,17 +117,23 @@ class Greetings {
         if (task.status !== "draft") throw new Error("只有草稿可以修改。");
         const friends = new Map(this.store.getContacts(task.account).contacts.filter(c => c.kind === "friend").map(c => [c.peer, c]));
         const existing = new Map(task.rows.map(row => [row.peer, row]));
+        const removed = new Map((task.removed || []).map(row => [row.peer, row]));
         const seen = new Set();
         const rows = input.rows.map(item => {
             const friend = friends.get(item.peer);
             if (!friend || seen.has(item.peer)) throw new Error("存在重复或未知好友，请刷新通讯录。");
             seen.add(item.peer);
-            const old = existing.get(item.peer);
+            const old = existing.get(item.peer) || removed.get(item.peer);
             if (old?.uid && friend.uid && old.uid !== friend.uid) throw new Error("好友身份变更，请重新核实：" + item.peer);
+            if (old && !pending(old)) return old;
+            if (removed.has(item.peer)) item = old;
             return { ...old, peer: friend.peer, name: friend.name, uid: friend.uid || old?.uid || "",
                 priority: Boolean(item.priority), merge: Boolean(item.merge), text: String(item.text || "").trim(),
                 state: "待发送", next: 0, detail: "" };
         });
+        for (const row of task.rows) if (!seen.has(row.peer)) removed.set(row.peer, row);
+        for (const peer of seen) removed.delete(peer);
+        task.removed = [...removed.values()];
         Object.assign(task, { name: String(input.name || "").trim() || "专属祝福", date: String(input.date),
             start: String(input.start), end: String(input.end), rows });
         this.save(task);
@@ -151,16 +162,41 @@ class Greetings {
         return issues;
     }
 
-    async arm(task, confirm) {
-        if (task.status !== "draft") throw new Error("任务已排期。");
-        const window = timeWindow(task);
+    async sendOne(task, peer, confirm) {
+        const row = task.rows.find(r => r.peer === peer);
+        if (task.status !== "draft" || !row || !pending(row)) throw new Error("只能提前发送草稿中尚未发送的好友。");
+        const revision = task.revision;
+        const issues = await this.validate({ ...task, rows: [row] });
+        if (issues.length) return issues;
+        if (!await confirm()) return ["已取消，未发送。"];
+        if (this.account() !== task.account || task.revision !== revision) throw new Error("账号或任务已变化，请重新核对。");
+        if (this.busy || this.scheduler.getStatus().running) throw new Error("发送队列正在忙，请稍后再试。");
+        this.busy = true;
+        try {
+            await this.scheduler.runWhenIdle(async () => {
+                do {
+                    const wait = Math.max(this.nextAt, task.nextAt || 0) - this.now();
+                    if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
+                    await this.deliver(task, row);
+                } while (row.state === "发送中");
+            });
+        } finally { this.busy = false; }
+        return [];
+    }
+
+    async arm(task, confirm, immediate = false) {
+        const early = immediate && task.status === "armed" && this.now() < task.from;
+        if (task.status !== "draft" && !early) throw new Error("任务已开始或已结束。");
+        if (!task.rows.some(pending)) return ["没有待发送的好友。"];
+        const window = immediate ? { from: this.now(), until: Number.MAX_SAFE_INTEGER } : timeWindow(task);
         if (window.until <= this.now()) throw new Error("发送窗口已经结束，请修改日期或时间。");
         const revision = task.revision;
         const issues = await this.validate(task);
         if (issues.length) return issues;
-        if (!await confirm()) return ["已取消，仍为草稿。"];
+        if (!await confirm()) return ["已取消，任务保持原状。"];
+        if (immediate && await this.liveAccount() !== task.account) throw new Error("请先打开当前账号的 QQ 主窗口。");
         if (task.revision !== revision || this.account() !== task.account || window.until <= this.now()) throw new Error("任务或登录状态已变化，请重新核对。");
-        Object.assign(task, window, { status: "armed", preflight: false, note: "" });
+        Object.assign(task, window, { status: "armed", immediate, preflight: false, note: "" });
         this.save(task);
         return [];
     }
@@ -170,8 +206,8 @@ class Greetings {
         else if (action === "resume" && task.status === "paused" && this.now() < task.until) {
             task.status = "armed"; task.note = ""; task.preflight = false;
         } else if (action === "edit" && ["paused", "armed"].includes(task.status)
-            && !task.rows.some(r => !pending(r) || r.next)) {
-            task.status = "draft"; task.note = "";
+            && !task.rows.some(r => !r.early && (!pending(r) || r.next))) {
+            task.status = "draft"; task.immediate = false; task.note = "";
         } else if (action === "stop" && ["armed", "paused"].includes(task.status)) {
             task.status = "stopped";
             for (const row of task.rows.filter(pending)) row.state = "已停止";
@@ -209,23 +245,30 @@ class Greetings {
         } finally { this.busy = false; }
     }
 
-    async deliver(task) {
-        const active = () => task.status === "armed" && this.account() === task.account
-            && this.now() >= task.from && this.now() < task.until;
-        if (!active()) return;
-        const row = task.rows.find(r => pending(r) && r.next > 0) || task.rows.find(r => pending(r) && r.priority) || task.rows.find(pending);
+    async deliver(task, direct = null) {
+        const active = () => this.account() === task.account && (direct ? task.status === "draft" :
+            task.status === "armed" && this.now() >= task.from && this.now() < task.until);
+        const row = direct || task.rows.find(r => pending(r) && r.next > 0) || task.rows.find(r => pending(r) && r.priority) || task.rows.find(pending);
         if (!row) { task.status = "done"; this.save(task); return; }
-        if (await this.liveAccount() !== task.account) {
+        const live = await this.liveAccount();
+        if (live !== task.account || !active()) {
+            if (direct) {
+                if (!row.next) throw new Error("未发送，请先打开当前账号的 QQ 主窗口。");
+                row.state = "未完成";
+                row.detail = "账号已切换或主窗口不可用，已提交部分内容，请核实。";
+                this.save(task);
+                return;
+            }
             if (active() && !task.note) {
                 task.note = "正在等待当前账号的 QQ 主窗口，暂不发送。";
                 this.save(task);
             }
             return;
         }
-        if (!active()) return;
         task.note = "";
         const settings = this.store.getSettings();
         const messages = content(row);
+        if (direct) row.early = true;
         row.state = "发送中";
         this.save(task); // Crash after this point must never automatically replay an uncertain delivery.
         try {
@@ -235,7 +278,7 @@ class Greetings {
             if (!active()) throw new Error("任务暂停或时间已截止。");
             const detail = await this.scheduler.sendMessage("friend", row.peer, message, row.uid, active);
             row.next = row.merge ? messages.length : row.next + 1;
-            row.state = row.next === messages.length ? "已受理" : task.status === "stopped" ? "已停止" : "待发送";
+            row.state = row.next === messages.length ? "已受理" : direct ? "发送中" : task.status === "stopped" ? "已停止" : "待发送";
             row.detail = detail;
         } catch (err) {
             row.state = this.scheduler.RejectedError && err instanceof this.scheduler.RejectedError ? "失败" : "结果未知";

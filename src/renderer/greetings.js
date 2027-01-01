@@ -9,7 +9,7 @@ export function greetingPanel({ api, el, state, contactKey, groupContactsByCateg
     const account = state().auth.uin;
     let task, tasks = [], issues = [], current = "", filter = "", query = "", picking = false;
     let reviewing = false, busy = false, dirty = false, editTimer, revision = 0, saving = Promise.resolve(), seconds = 0;
-    let player, audioUrl;
+    let player, audioUrl, lastRecorded;
     const pickerOpen = new Set(), rosterOpen = new Set();
     const scroll = new Map();
     let page = "", reveal = false, pickerQuery = "", pickerList = "";
@@ -23,8 +23,25 @@ export function greetingPanel({ api, el, state, contactKey, groupContactsByCateg
     const check = (name, checked, onChange) => el("label", { class: "qqb-row", style: "cursor:pointer" },
         el("input", { type: "checkbox", checked, onChange: e => onChange(e.target.checked) }), name);
     const option = (value, label, selected) => el("option", { value, selected }, label);
+    const statusLabel = t => t.immediate && t.status === "armed" ? "执行中" : statuses[t.status];
     const selected = () => task?.rows.find(r => r.peer === current);
     const call = (action, extra = {}) => api.greeting(action, { account, id: task?.id, revision: task?.revision, ...extra });
+
+    function info(title, paragraphs) {
+        return el("button", { type: "button", class: "qqg-info", title, "aria-label": title, onClick: () => {
+            const box = el("dialog", { class: "qqg-help", "aria-label": title },
+                el("strong", {}, title), ...paragraphs.map(text => el("p", {}, text)),
+                button("知道了", () => box.close(), "primary"));
+            box.addEventListener("close", () => box.remove(), { once: true });
+            host.append(box);
+            box.showModal();
+        } }, "i");
+    }
+
+    function removeRows(rows) {
+        const remove = new Set(rows.map(r => r.peer));
+        perform("members", { peers: task.rows.filter(r => !remove.has(r.peer)).map(r => r.peer) });
+    }
 
     function update(result) {
         tasks = result.tasks; task = result.task; issues = result.issues;
@@ -76,19 +93,25 @@ export function greetingPanel({ api, el, state, contactKey, groupContactsByCateg
         try {
             if (action !== "reload") await flush();
             else { clearTimeout(editTimer); dirty = false; }
-            const command = action === "review" ? "check" : ["reload", "saveDraft"].includes(action) ? "list" : action;
+            const command = action === "review" ? "check" : action === "reload" ? "list" : action;
             const result = await call(command, extra);
             reviewing = action === "review" && result.issues.length === 0;
             if (task?.status !== result.task?.status) filter = query = "";
             if (task?.id !== result.task?.id) {
-                current = ""; picking = false; filter = query = pickerQuery = pickerList = "";
+                lastRecorded = ""; current = ""; picking = false; filter = query = pickerQuery = pickerList = "";
                 page = ""; scroll.clear(); rosterOpen.clear(); pickerOpen.clear();
             }
+            if (action === "members") { picking = false; lastRecorded = ""; }
             const nextPeer = next && nextFriend(true);
+            if (action === "record") lastRecorded = extra.peer;
             update(result);
             if (nextPeer) { current = nextPeer; reveal = true; }
-            say(issues.length ? "请查看下方检查结果" : ({
+            const sent = action === "one" && task.rows.find(r => r.peer === extra.peer);
+            if (sent && !issues.length) {
+                say(sent.name + " (" + sent.peer + ") · " + sent.state + (sent.state === "已受理" ? "，本任务后续会跳过。" : "，请核对会话。"));
+            } else say(issues.length ? issues[0] : ({
                 check: "录音、好友身份和图片检查通过。", arm: "排期已确认，请保持电脑唤醒、QQ 在线。",
+                now: "已开始执行待发名单，请保持 QQ 在线。", members: "名单已保存。",
                 record: "录音已保存。", voice: "已返回录音工作台。", copy: "文案处理完成。", saveDraft: "草稿已保存。",
             }[action] || ""));
         } catch (err) { say(err.message); }
@@ -126,14 +149,14 @@ export function greetingPanel({ api, el, state, contactKey, groupContactsByCateg
     });
 
     function startRecording() {
-        if (busy || reviewing || picking || recorder.active || task?.status !== "draft" || !selected()) return;
+        if (busy || reviewing || picking || recorder.active || task?.status !== "draft" || selected()?.state !== "待发送") return;
         stopAudio();
         say("");
         recorder.start({ id: task.id, peer: current });
     }
 
     function shortcuts(e) {
-        if (picking || reviewing || !host.isConnected || !host.getClientRects().length || !e.altKey || e.repeat || busy) return;
+        if (picking || reviewing || host.querySelector("dialog[open]") || !host.isConnected || !host.getClientRects().length || !e.altKey || e.repeat || busy) return;
         const row = selected();
         if (!row || !["KeyR", "KeyP", "KeyN"].includes(e.code)) return;
         e.preventDefault();
@@ -141,7 +164,7 @@ export function greetingPanel({ api, el, state, contactKey, groupContactsByCateg
         if (e.code === "KeyP" && !recorder.active && row.voice) preview(row);
         if (e.code === "KeyN" && !recorder.active) {
             const peer = nextFriend(false);
-            if (peer) { stopAudio(); current = peer; reveal = true; draw(); }
+            if (peer) { stopAudio(); lastRecorded = ""; current = peer; reveal = true; draw(); }
         }
     }
 
@@ -155,13 +178,9 @@ export function greetingPanel({ api, el, state, contactKey, groupContactsByCateg
         const listId = el("select", { class: "qqb-select", onChange: e => { pickerList = e.target.value; list(); } },
             option("", "全部好友", !pickerList), ...state().lists.map(l => option(l.id, l.name, String(l.id) === pickerList)));
         const area = el("div");
-        const done = button("保存名单", async () => {
-            const old = new Map(task.rows.map(r => [r.peer, r]));
-            task.rows = friends.filter(f => chosen.has(contactKey(f))).map(f => old.get(f.peer) || {
-                peer: f.peer, name: f.name, text: "", state: "待发送", priority: false, merge: false,
-            });
-            picking = false;
-            changed(); await perform("list");
+        const done = button("保存名单", () => {
+            const peers = friends.filter(f => chosen.has(contactKey(f))).map(f => f.peer);
+            perform("members", { peers });
         }, "primary");
         function count() { done.textContent = "保存名单（" + chosen.size + " 人）"; }
         function list() {
@@ -188,14 +207,14 @@ export function greetingPanel({ api, el, state, contactKey, groupContactsByCateg
         }
         list();
         return el("div", { class: "qqb-card" }, el("strong", {}, "选择好友"),
-            muted("仅添加好友，自动去重。已有名单中的群聊会被忽略。取消勾选会从本任务移除该人的内容。"),
+            muted("勾选个人或整组加入，取消勾选即可移除。只更改当前祝福，不会改动 QQ 通讯录。"),
             search, listId, area, line(done, button("取消", () => { picking = false; draw(); })));
     }
 
     function rosterGroups() {
         const contacts = new Map(state().contacts.filter(c => c.kind === "friend").map(c => [c.peer, c]));
         const rows = task.rows.filter(r => !filter || (filter === "missing" ? !r.voice : filter === "priority" ? r.priority
-            : filter === "error" ? ["失败", "结果未知", "已截止", "已停止"].includes(r.state) : r.state === filter));
+            : filter === "error" ? ["失败", "结果未知", "未完成", "已截止", "已停止"].includes(r.state) : r.state === filter));
         return groupContactsByCategory(rows.map(r => {
             const c = contacts.get(r.peer);
             return { ...r, kind: "friend", category: c?.category, nickname: c?.nickname, remark: c?.remark };
@@ -209,8 +228,10 @@ export function greetingPanel({ api, el, state, contactKey, groupContactsByCateg
         return following.find(r => !missingOnly || !r.voice)?.peer;
     }
 
-    function person(row, editing) {
+    function person(row, draft) {
         if (!row) return muted("点击「选择好友」建立名单，再逐个录制或按 QQ 号批量导入。");
+        const editing = draft && row.state === "待发送";
+        const last = draft && lastRecorded !== row.peer && task.rows.find(r => r.peer === lastRecorded && r.state === "待发送");
         const card = el("div", { class: "qqb-card" },
             el("strong", {}, row.name + " · " + row.peer),
             muted(row.voice ? row.voice + " · " + row.duration + " 秒" : "还没有录音"));
@@ -222,7 +243,14 @@ export function greetingPanel({ api, el, state, contactKey, groupContactsByCateg
                 editing && button("导入录音", () => perform("voice", { peer: row.peer })),
                 row.voice && button("试听", () => preview(row)), row.voice && button("停止试听", stopAudio)));
         }
+        if (draft) {
+            card.append(line(
+                editing && button("直接发送给此人", () => perform("one", { peer: row.peer }), "primary", !row.voice),
+                last && button("发送刚录好的祝福给 " + last.name + " (" + last.peer + ")", () => perform("one", { peer: last.peer })),
+                button("移除此人", () => removeRows([row]), "danger sm")));
+        }
         if (!editing) {
+            if (draft) card.append(muted("此人已提前处理，后续执行将跳过。请在 QQ 会话中核实结果。"));
             card.append(muted([row.priority ? "优先" : "普通", row.merge ? "合并卡片" : "逐条", row.image, row.state, row.detail].filter(Boolean).join(" · ")),
                 el("div", { style: "white-space:pre-wrap;overflow-wrap:anywhere" }, row.text));
             return card;
@@ -251,20 +279,23 @@ export function greetingPanel({ api, el, state, contactKey, groupContactsByCateg
                 if (reveal && group.rows.some(r => r.peer === current)) rosterOpen.add(group.key);
                 const open = Boolean(query.trim()) || rosterOpen.has(group.key);
                 const done = group.rows.filter(r => editing ? r.voice : r.state === "已受理").length;
-                nodes.push(el("button", { type: "button", class: "qqb-cat-header qqg-group",
+                const header = el("button", { type: "button", class: "qqb-cat-header qqg-group",
                     "aria-expanded": open, onClick: () => {
                         if (open) rosterOpen.delete(group.key); else rosterOpen.add(group.key);
                         populate();
                     } },
                     el("span", { class: "qqb-cat-arrow" }, open ? "▾" : "▸"),
                     el("span", { class: "qqg-group-name", title: group.label }, group.label),
-                    el("span", { class: "qqb-cat-count" }, (editing ? "已录 " : "已受理 ") + done + "/" + group.rows.length)));
+                    el("span", { class: "qqb-cat-count" }, (editing ? "已录 " : "已受理 ") + done + "/" + group.rows.length));
+                const remove = editing && button(filter || query.trim() ? "移除匹配" : "移除整组",
+                    () => removeRows(group.rows), "sm qqg-remove");
+                nodes.push(el("div", { class: "qqg-group-row" }, header, remove));
                 if (!open) continue;
                 for (const r of group.rows) {
                     nodes.push(el("button", { type: "button", class: "qqg-person" + (current === r.peer ? " selected" : ""),
-                        onClick: () => { stopAudio(); current = r.peer; draw(); } },
+                        onClick: () => { stopAudio(); lastRecorded = ""; current = r.peer; draw(); } },
                         el("span", {}, (r.priority ? "★ " : "") + r.name, el("small", {}, r.peer)),
-                        el("span", {}, editing ? (r.voice ? r.duration + " 秒" : "待录") : r.state)));
+                        el("span", {}, editing && r.state === "待发送" ? (r.voice ? r.duration + " 秒" : "待录") : r.state)));
                 }
             }
             const top = list.scrollTop;
@@ -272,11 +303,13 @@ export function greetingPanel({ api, el, state, contactKey, groupContactsByCateg
             list.scrollTop = top;
         }
         const filters = el("select", { class: "qqb-select", onChange: e => { filter = e.target.value; populate(); } },
-            ...[["", "全部"], ["priority", "优先"], ...(editing ? [["missing", "缺录音"]] :
-                [["待发送", "待发送"], ["已受理", "已受理"], ["error", "失败 / 未知 / 未发"]])].map(([k, title]) => option(k, title, filter === k)));
+            ...[["", "全部"], ["priority", "优先"], ...(editing ? [["missing", "缺录音"]] : []),
+                ["待发送", "待发送"], ["已受理", "已受理"], ["error", "失败 / 未知 / 未发"]].map(([k, title]) => option(k, title, filter === k)));
         populate();
         return el("div", { class: "qqg-grid" },
-            el("div", { class: "qqb-card" }, search, filters, list), person(selected(), editing));
+            el("div", { class: "qqb-card" },
+                editing && button("＋ 添加好友或分组", () => { stopAudio(); picking = true; draw(); }),
+                search, filters, list), person(selected(), editing));
     }
 
     function progress() {
@@ -288,14 +321,15 @@ export function greetingPanel({ api, el, state, contactKey, groupContactsByCateg
         const seconds = Math.round(Math.max(0, remaining - 1) * (settings.minDelaySec + settings.maxDelaySec) / 2);
         const editing = task.status === "draft";
         const start = editing ? new Date(task.date + "T" + task.start) : new Date(task.from);
-        const cutoff = editing ? new Date(task.date + "T" + task.end) : new Date(task.until);
+        const cutoff = editing ? new Date(task.date + "T" + task.end) : task.until;
         if (editing && task.end < task.start) cutoff.setDate(cutoff.getDate() + 1);
         const eta = Math.max(+start, Date.now(), task.nextAt || 0) + seconds * 1000;
         const ready = rows.filter(r => r.voice).length;
         return el("div", { class: "qqb-card" },
             el("strong", {}, editing ? "已备好录音 " + ready + " / " + rows.length + " · 缺 " + (rows.length - ready) + " 份"
+                    + " · 已提前处理 " + (rows.length - waiting) + " 人（执行时跳过）"
                 : "已受理 " + count("已受理") + " · 剩余 " + waiting + " · 失败 " + count("失败") + " · 结果未知 " + count("结果未知")
-                    + " · 未发 " + (count("已截止") + count("已停止"))),
+                    + " · 未发 " + (count("已截止") + count("已停止") + count("未完成"))),
             el("progress", { max: Math.max(rows.length, 1), value: editing ? ready : rows.length - waiting, style: "width:100%;accent-color:var(--qqb-accent)" }),
             muted("优先 " + rows.filter(r => r.priority).length + " 人 · 剩余 " + remaining + " 条 · 仅间隔约 " + Math.ceil(seconds / 60) + " 分钟，另需上传和处理时间。"
                 + ((task.status === "armed" || reviewing) && waiting ? "按平均间隔估算约 " + clock(eta) + " 完成。" : "")),
@@ -303,7 +337,7 @@ export function greetingPanel({ api, el, state, contactKey, groupContactsByCateg
     }
 
     function review() {
-        const rows = [...task.rows].sort((a, b) => Number(b.priority) - Number(a.priority));
+        const rows = task.rows.filter(r => r.state === "待发送").sort((a, b) => Number(b.priority) - Number(a.priority));
         const range = task.date + " " + task.start + " 至 " + (task.end < task.start ? "次日 " : "") + task.end;
         return el("div", { class: "qqb-card" },
             el("strong", {}, task.name + " · " + range),
@@ -335,10 +369,17 @@ export function greetingPanel({ api, el, state, contactKey, groupContactsByCateg
 
     function renderPage() {
         const rec = recorder.active;
+        const draft = task?.status === "draft";
+        const early = task?.status === "armed" && Date.now() < task.from;
+        const changing = rec || picking || reviewing;
         const top = line(el("select", { class: "qqb-select", disabled: rec, style: "flex:1;min-width:160px",
             onChange: e => perform("list", { id: e.target.value }) },
-            ...tasks.map(t => option(t.id, t.name + " · " + t.date + " · " + statuses[t.status], t.id === task?.id))),
-            button("新建祝福", () => perform("create"), "primary", rec), button("重新载入", () => { if (!dirty || window.confirm("放弃尚未保存的更改并重新载入？")) perform("reload"); }, "", rec));
+            ...tasks.map(t => option(t.id, t.name + " · " + (t.immediate ? "立即执行" : t.date) + " · " + statusLabel(t), t.id === task?.id))),
+            button("新建祝福", () => perform("create"), "primary", rec),
+            draft && button("保存草稿", () => perform("saveDraft"), "", changing),
+            (draft || early) && button("立即执行", () => perform("now"), "primary", changing || !task.rows.some(r => r.state === "待发送")),
+            task && button("删除祝福", () => perform("delete"), "danger", changing || task.status === "armed"),
+            button("重新载入", () => { if (!dirty || window.confirm("放弃尚未保存的更改并重新载入？")) perform("reload"); }, "", rec));
         host.replaceChildren(top, status);
         if (!state().voiceReady) host.append(muted("请先启用 QQ 语音助手，再完全重启 QQ。"));
         if (!task) { host.append(muted("新建一次性任务，选择好友，给每人录制不同的语音。草稿不会自动发送。")); return; }
@@ -354,22 +395,32 @@ export function greetingPanel({ api, el, state, contactKey, groupContactsByCateg
                 el("div", { class: "qqg-dates" }, input("name", "text", "任务名"), input("date", "date", "发送日期"),
                     input("start", "time", "开始"), input("end", "time", "截止")),
                 muted("本机时间，只执行一次。截止早于开始表示次日截止。请在发送期间保持 QQ 在线、电脑唤醒。"),
-                line(button("选择好友", () => { picking = true; draw(); }, "primary"),
+                line(button("选择好友", () => { stopAudio(); picking = true; draw(); }, "primary"),
                     button("导入文件夹", () => perform("folder")), button("批量选录音", () => perform("bulk")),
-                    button("导出文案表", () => perform("export")), button("导入文案表", () => perform("copy"))),
+                    info("如何批量导入录音", [
+                        "先选择好友。用 QQ 号命名录音，例如 123456789_小明.mp3 或 123456789.wav，每人一份，最长 60 秒。",
+                        "「导入文件夹」只读取所选目录的第一层。「批量选录音」可多选单个文件。常用格式包括 MP3、WAV、M4A、FLAC 和 MP4。",
+                        "按 QQ 号匹配，同一 QQ 号有多个文件、名单外或已有录音的条目会跳过。单独更换请使用该好友的「导入录音」。",
+                    ]),
+                    button("导出文案表", () => perform("export")), button("导入文案表", () => perform("copy")),
+                    info("如何导入和导出文案表", [
+                        "先导出当前待发好友的 JSON 文案表。表中含姓名与 QQ 号，请妥善保管。",
+                        "保留 version、greetings 和每人的 peer（QQ 号字符串）。填写 text（专属文字），priority 控制优先发送，merge 控制合并卡片，开关填写 true 或 false。",
+                        "另存为 UTF-8 JSON 后导入。按 peer 更新待发好友，可以只保留部分行。重复或无效号码会取消整次导入。文案表不含录音和图片，导入后不会自动发送。",
+                    ])),
                 muted("录音按 123456789_备注.mp3 或 123456789.wav 匹配名单，不覆盖已有录音。文案表含姓名和 QQ 号，仅保存在本机。")));
         } else {
-            host.append(line(el("strong", {}, statuses[task.status] + " · " + task.date + " " + task.start + " 至 " + (task.end < task.start ? "次日 " : "") + task.end),
+            host.append(line(el("strong", {}, statusLabel(task) + " · " + (task.immediate ? "立即执行" : task.date + " " + task.start + " 至 " + (task.end < task.start ? "次日 " : "") + task.end)),
                 task.status === "armed" && button("暂停", () => perform("pause")),
+                task.status === "armed" && muted("暂停后可删除任务。"),
                 task.status === "paused" && button("继续未发部分", () => perform("resume"), "primary"),
-                ["armed", "paused"].includes(task.status) && task.rows.every(r => !r.next && r.state === "待发送") && button("撤回排期并编辑", () => perform("edit")),
+                ["armed", "paused"].includes(task.status) && task.rows.every(r => r.early || (!r.next && r.state === "待发送")) && button("撤回排期并编辑", () => perform("edit")),
                 ["armed", "paused"].includes(task.status) && button("终止任务", () => perform("stop"), "danger")));
         }
         if (task.note) host.append(muted(task.note));
         if (issues.length) host.append(el("div", { class: "qqg-issues" }, issues.join("\n")));
         host.append(progress());
-        if (editing) host.append(line(button("保存草稿", () => perform("saveDraft")),
-            button("检查名单和录音", () => perform("check")), button("核对并排期", () => perform("review"), "primary")));
+        if (editing) host.append(line(button("检查名单和录音", () => perform("check")), button("核对并排期", () => perform("review"), "primary", !task.rows.some(r => r.state === "待发送"))));
         if (task.rows.length) host.append(roster(editing));
         if (rec) {
             // Leave only the recording controls interactive without collapsing the settings page.

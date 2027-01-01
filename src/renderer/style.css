@@ -668,3 +668,14 @@
     .qqg-grid .qqg-list { max-height: 170px; }
 }
 .qqg .qqg-review { text-align: left; white-space: pre-wrap; overflow-wrap: anywhere; flex-shrink: 0; }
+
+.qqg-group-row { display: flex; align-items: center; gap: 3px; }
+.qqg-group-row .qqg-group { flex: 1; min-width: 0; }
+.qqg-group-row .qqg-remove { background: transparent; border-color: transparent; color: var(--qqb-subtext); flex: none; padding: 4px; font-size: 11px; }
+.qqg-group-row .qqg-remove:hover { color: var(--qqb-danger); }
+.qqg-info { display: inline-grid; place-items: center; width: 19px; height: 19px; padding: 0; border: 1px solid currentColor; border-radius: 50%; background: transparent; color: var(--qqb-accent); cursor: pointer; font: bold 13px Georgia, serif; }
+.qqg-info:hover { background: var(--qqb-surface-2); }
+.qqg-help { width: min(410px, 85vw); border: 1px solid var(--qqb-border); border-radius: 12px; padding: 22px; color: var(--qqb-text); background: var(--qqb-bg); font-size: 14px; line-height: 1.7; }
+.qqg-help::backdrop { background: rgba(0,0,0,.34); }
+.qqg-help strong { font-size: 16px; }
+.qqg-help p { margin: 12px 0; }
