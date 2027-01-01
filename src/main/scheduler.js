@@ -9,10 +9,11 @@ function randomDelayMs(minSec, maxSec) {
 }
 
 class BroadcastScheduler {
-    constructor({ store, getActiveAccount, sendMessage, RejectedError, onStateChanged, tickMs = 15000 }) {
+    constructor({ store, getActiveAccount, sendMessage, prepareCard, RejectedError, onStateChanged, tickMs = 15000 }) {
         this.store = store;
         this.getActiveAccount = getActiveAccount;
         this.sendMessage = sendMessage;
+        this.prepareCard = prepareCard;
         this.RejectedError = RejectedError;
         this.onStateChanged = onStateChanged || (() => {});
         this.tickMs = tickMs;
@@ -115,18 +116,24 @@ class BroadcastScheduler {
         });
     }
 
-    async _drain() {
+    runWhenIdle(job) {
+        return this._drain(job);
+    }
+
+    async _drain(job) {
         if (this._running) return;
         this._running = true;
         try {
+            if (job) await job();
             while (this._queue.length > 0) {
                 const { account, runId } = this._queue.shift();
                 await this._deliverRun(account, runId);
             }
         } finally {
             this._running = false;
+            const notify = !job || this._activeRun;
             this._activeRun = null;
-            this.onStateChanged({ type: "idle" });
+            if (notify) this.onStateChanged({ type: "idle" });
         }
     }
 
@@ -137,6 +144,24 @@ class BroadcastScheduler {
 
         this._activeRun = { account, runId };
         this.onStateChanged({ type: "run_started", account, runId });
+
+        const canSend = () => !this._stoppedRuns.has(key) && String(this.getActiveAccount()) === String(account);
+        let card;
+        if (run.merge) {
+            if (!run.items.some(i => i.state === "等待中")) return;
+            try {
+                if (!canSend()) throw new Error("当前账号已切换或批次已停止。");
+                card = await this.prepareCard(run, canSend);
+                if (card?.type !== "forward" || card.msgInfos?.length !== run.messages.length) {
+                    throw new Error("缺少本人会话的完整回执。");
+                }
+            } catch (err) {
+                this.store.skipPendingItems(account, runId, "未向收件人发送。" + err.message);
+                this._stoppedRuns.delete(key);
+                this.onStateChanged({ type: "run_finished", account, runId });
+                return;
+            }
+        }
 
         let sentInThisRun = 0;
 
@@ -178,11 +203,11 @@ class BroadcastScheduler {
             this.store.updateItem(account, runId, nextItem.id, "发送中", "");
             this.onStateChanged({ type: "run_updated", account, runId, itemId: nextItem.id });
 
-            const text = freshRun.messages[nextItem.seq] || "";
+            const message = card || freshRun.messages[nextItem.seq] || "";
             let state;
             let detail;
             try {
-                detail = await this.sendMessage(nextItem.kind, nextItem.peer, text, nextItem.uid);
+                detail = await this.sendMessage(nextItem.kind, nextItem.peer, message, nextItem.uid, canSend);
                 state = "已受理";
             } catch (err) {
                 if (this.RejectedError && err instanceof this.RejectedError) {

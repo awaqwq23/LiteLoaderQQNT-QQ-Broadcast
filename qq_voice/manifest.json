@@ -1,0 +1,26 @@
+{
+  "manifest_version": 4,
+  "type": "extension",
+  "name": "QQ 语音助手",
+  "slug": "qq_voice",
+  "description": "导出聊天语音，将本机音频作为语音发送给好友或群聊。支持 QQ 群发助手。",
+  "version": "1.1.0",
+  "icon": "./icon.svg",
+  "authors": [
+    {
+      "name": "awaqwq233",
+      "link": "https://github.com/awaqwq23"
+    }
+  ],
+  "platform": [
+    "win32"
+  ],
+  "dependencies": [
+    "ipc_interceptor"
+  ],
+  "injects": {
+    "main": "./src/main.js",
+    "preload": "./src/preload.js",
+    "renderer": "./src/renderer.js"
+  }
+}

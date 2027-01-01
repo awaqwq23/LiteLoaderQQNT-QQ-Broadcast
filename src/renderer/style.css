@@ -641,3 +641,60 @@
     color: #ffffff;
     font-weight: 600;
 }
+
+.qqg { overflow-anchor: none; display: grid; gap: 12px; min-width: 0; }
+.qqg .qqb-card { min-width: 0; }
+.qqg [role="status"] { min-height: 1.5em; }
+.qqg-dates { display: grid; grid-template-columns: minmax(120px, 2fr) 145px 110px 110px; gap: 8px; }
+.qqg-dates input { margin-top: 5px; color-scheme: light dark; }
+.qqg-grid { display: grid; grid-template-columns: minmax(180px, 2fr) minmax(250px, 3fr); gap: 12px; align-items: start; }
+.qqg-list { max-height: 310px; overflow: auto; display: flex; flex-direction: column; gap: 4px; position: relative; }
+.qqg-list > * { flex-shrink: 0; }
+.qqg-grid .qqg-list { height: 310px; }
+.qqg .qqg-group { border: 0; color: inherit; background: transparent; font: inherit; font-weight: 600; text-align: left; }
+.qqg-group-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.qqg-group .qqb-cat-count { flex-shrink: 0; }
+.qqg-person:hover { background: var(--qqb-surface-2); }
+.qqg-person { display: flex; align-items: center; gap: 6px; justify-content: space-between; padding: 8px; color: inherit; border-radius: 8px; text-align: left; background: transparent; border: 1px solid transparent; cursor: pointer; font-size: 13px; }
+.qqg-person.selected { border-color: var(--qqb-accent); background: var(--qqb-surface-2); }
+.qqg-person span:first-child { overflow-wrap: anywhere; }
+.qqg-person small { display: block; }
+.qqg-person small, .qqg-person span:last-child { font-size: 12px; color: var(--qqb-subtext); white-space: nowrap; }
+.qqg-issues { max-height: 145px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; border-left: 3px solid var(--qqb-warn); padding-left: 10px; }
+.qqg-time { font-variant-numeric: tabular-nums; color: var(--qqb-danger); }
+@media (max-width: 760px) {
+    .qqg-dates { grid-template-columns: 1fr 1fr; }
+    .qqg-grid { grid-template-columns: 1fr; }
+    .qqg-grid .qqg-list { max-height: 170px; }
+}
+.qqg .qqg-review { text-align: left; white-space: pre-wrap; overflow-wrap: anywhere; flex-shrink: 0; }
+
+.qqg-menu { position: fixed; inset: auto; margin: 0; width: max-content; min-width: 152px; max-width: min(300px, 95vw); border: 1px solid var(--qqb-border); border-radius: 10px; padding: 5px; color: var(--qqb-text); background: var(--qqb-bg); box-shadow: 0 5px 22px #0002; }
+.qqg-menu::backdrop { background: transparent; }
+.qqg-menu strong { display: block; font-size: 12px; padding: 6px 10px; color: var(--qqb-subtext); overflow-wrap: anywhere; }
+.qqg-menu .qqb-btn { display: block; text-align: left; width: 100%; background: transparent; border: none; padding: 8px 10px; }
+.qqg-menu .qqb-btn:hover { background: var(--qqb-surface-2); }
+.qqg-trial { overflow-wrap: anywhere; }
+.qqg-info { display: inline-grid; place-items: center; width: 19px; height: 19px; padding: 0; border: 1px solid currentColor; border-radius: 50%; background: transparent; color: var(--qqb-accent); cursor: pointer; font: bold 13px Georgia, serif; }
+.qqg-info:hover { background: var(--qqb-surface-2); }
+.qqg-help { width: min(410px, 85vw); border: 1px solid var(--qqb-border); border-radius: 12px; padding: 22px; color: var(--qqb-text); background: var(--qqb-bg); font-size: 14px; line-height: 1.7; }
+.qqg-help::backdrop { background: rgba(0,0,0,.34); }
+.qqg-help strong { font-size: 16px; }
+.qqg-help p { margin: 12px 0; }
+
+.qqb-picker-dialog { width: min(568px, 92vw); max-height: 88vh; overflow: auto; padding: 18px; border: 1px solid var(--qqb-border); border-radius: 12px; color: var(--qqb-text); background: var(--qqb-bg); font-size: 14px; }
+.qqb-picker-dialog::backdrop { background: #0006; }
+.qqb-picker { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; margin-top: 12px; }
+.qqb-picker .qqb-btn.primary { margin-left: auto; }
+.qqb-picker label.qqb-row { border-radius: 7px; accent-color: var(--qqb-accent); }
+.qqb-picker label.qqb-row:hover { background: var(--qqb-surface-2); }
+.qqb-picker label.qqb-row:has(> input:checked) {
+    background: color-mix(in srgb, var(--qqb-accent) 22%, var(--qqb-bg));
+    box-shadow: inset 0 0 0 1px var(--qqb-accent), inset 4px 0 var(--qqb-accent);
+}
+.qqb-sticker-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(72px, 1fr)); gap: 7px; max-height: 53vh; overflow: auto; }
+.qqb-sticker { position: relative; aspect-ratio: 1; padding: 4px; border: 2px solid transparent; border-radius: 9px; background: var(--qqb-surface); cursor: pointer; }
+.qqb-sticker:hover { background: var(--qqb-surface-2); }
+.qqb-sticker[aria-pressed="true"] { border-color: var(--qqb-accent); }
+.qqb-sticker img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.qqb-sticker small { position: absolute; bottom: 2px; right: 2px; border-radius: 3px; font-size: 10px; background: #000a; color: white; padding: 1px 4px; }

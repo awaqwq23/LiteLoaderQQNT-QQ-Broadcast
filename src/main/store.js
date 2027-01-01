@@ -52,6 +52,34 @@ function normalizeRecipients(rows, { allowEmpty = false } = {}) {
     return list;
 }
 
+function cleanMessagesForStore(messages, merge) {
+    if (!Array.isArray(messages)) messages = parseMessages(messages);
+    const result = messages.map(m => {
+        if (typeof m === "string") return m.trim();
+        if (m?.type === "forward") {
+            if (![1, 2].includes(m.srcContact?.chatType) || !m.srcContact.peerUid || !Array.isArray(m.msgInfos)
+                || !m.msgInfos.length || !m.msgInfos.every(info => /^[1-9]\d*$/.test(info.msgId))) {
+                throw new Error("聊天记录无效，请重新选择。");
+            }
+            return { type: "forward", title: m.title, srcContact: m.srcContact, msgInfos: m.msgInfos };
+        }
+        if (!["file", "image", "voice"].includes(m?.type) || !path.isAbsolute(m.path || "") || !m.size || !m.mtimeMs) {
+            throw new Error("附件无效，请重新选择。");
+        }
+        return { type: m.type, path: m.path, size: m.size, mtimeMs: m.mtimeMs };
+    }).filter(Boolean);
+    if (merge && (result.length < 2 || result.some(m => m.type === "forward"))) {
+        throw new Error("合并新内容至少需要两条消息，不能嵌套已有转发记录。");
+    }
+    return result;
+}
+
+function preview(message) {
+    if (typeof message === "string") return message.slice(0, 80);
+    if (message.type === "forward") return "[聊天记录] " + message.title + " · " + message.msgInfos.length + " 条";
+    return (message.type === "voice" ? "[语音] " : message.type === "image" ? "[图片] " : "[文件] ") + path.basename(message.path);
+}
+
 function isValidClock(value) {
     return typeof value === "string" && /^(?:[01][0-9]|2[0-3]):[0-5][0-9]$/.test(value);
 }
@@ -350,7 +378,7 @@ class BroadcastStore {
             });
     }
 
-    saveTask(account, { listId, clock, endClock = null, days, messages, taskId = null, enabled = true, windowSeed = null }) {
+    saveTask(account, { listId, clock, endClock = null, days, messages, merge = false, taskId = null, enabled = true, windowSeed = null }) {
         const bucket = this._ensureAccount(account);
         if (!isValidClock(clock)) throw new Error("请按 24 小时制填写开始时间，例如 08:05。");
         const cleanEndClock = endClock ? String(endClock).trim() : null;
@@ -359,7 +387,7 @@ class BroadcastStore {
         }
         const cleanDays = Array.from(new Set((days || []).map(Number))).filter((d) => Number.isInteger(d) && d >= 0 && d <= 6).sort((a, b) => a - b);
         if (!cleanDays.length) throw new Error("请至少选择一个星期。");
-        const cleanMessages = Array.isArray(messages) ? messages.map((m) => String(m).trim()).filter(Boolean) : parseMessages(messages);
+        const cleanMessages = cleanMessagesForStore(messages, merge);
         if (!cleanMessages.length) throw new Error("请填写定时消息。");
         const lid = Number(listId);
         if (!bucket.lists.some((l) => l.id === lid)) {
@@ -390,6 +418,7 @@ class BroadcastStore {
                 windowSeed: seed,
                 days: cleanDays,
                 messages: cleanMessages,
+                merge: Boolean(merge),
                 enabled: Boolean(enabled),
             };
             bucket.tasks.push(entry);
@@ -403,6 +432,7 @@ class BroadcastStore {
         existing.windowSeed = seed;
         existing.days = cleanDays;
         existing.messages = cleanMessages;
+        existing.merge = Boolean(merge);
         existing.enabled = Boolean(enabled);
         this._save();
         return existing;
@@ -423,10 +453,10 @@ class BroadcastStore {
         this._save();
     }
 
-    enqueue(account, title, rows, messages, occurrence = null) {
+    enqueue(account, title, rows, messages, occurrence = null, merge = false) {
         const bucket = this._ensureAccount(account);
         const members = normalizeRecipients(rows);
-        const cleanMessages = Array.isArray(messages) ? messages.map((m) => String(m).trim()).filter(Boolean) : parseMessages(messages);
+        const cleanMessages = cleanMessagesForStore(messages, merge);
         if (!cleanMessages.length) throw new Error("请填写消息正文。");
 
         if (occurrence && bucket.runs.some((r) => r.occurrence === occurrence)) {
@@ -438,7 +468,7 @@ class BroadcastStore {
         const items = [];
         for (const m of members) {
             const uid = m.uid || uidMap.get(`${m.kind}:${m.peer}`) || "";
-            for (let seq = 0; seq < cleanMessages.length; seq++) {
+            for (let seq = 0; seq < (merge ? 1 : cleanMessages.length); seq++) {
                 items.push({
                     id: this.data.nextId.item++,
                     kind: m.kind,
@@ -457,6 +487,7 @@ class BroadcastStore {
             title: String(title || "手动群发"),
             created: formatDateTimeLocal(new Date()),
             messages: cleanMessages,
+            merge: Boolean(merge),
             occurrence: occurrence || null,
             items,
         };
@@ -483,7 +514,7 @@ class BroadcastStore {
             if (plan.drawn.getTime() !== minute.getTime()) continue;
             if (bucket.runs.some((r) => r.occurrence === plan.occurrence)) continue;
 
-            const run = this.enqueue(account, `定时 · ${lst.name}`, lst.members, task.messages, plan.occurrence);
+            const run = this.enqueue(account, `定时 · ${lst.name}`, lst.members, task.messages, plan.occurrence, task.merge);
             if (run) createdRuns.push(run);
         }
         return createdRuns;
@@ -528,7 +559,7 @@ class BroadcastStore {
                 title: r.title,
                 created: r.created,
                 messagesCount: r.messages.length,
-                messagesPreview: (r.messages[0] || "").slice(0, 80),
+                messagesPreview: (r.merge ? "[合并 " + r.messages.length + " 条] " : "") + preview(r.messages[0] || ""),
                 total: r.items.length,
                 accepted: 0,
                 failed: 0,

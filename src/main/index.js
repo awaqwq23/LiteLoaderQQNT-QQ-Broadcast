@@ -2,9 +2,13 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
-const { ipcMain, BrowserWindow } = require("electron");
+const { ipcMain, BrowserWindow, dialog } = require("electron");
 const { BroadcastStore, parseMessages } = require("./store");
 const { NtBridge, RejectedError, nativeGroupCategoryFromRole } = require("./nt_bridge");
+const files = require("./attachments");
+const records = require("./chat_records");
+const stickers = require("./stickers");
+const { composeCard } = require("./compose_card");
 const { BroadcastScheduler } = require("./scheduler");
 const { importFromLegacyDb, defaultLegacyDbPath } = require("./importer");
 
@@ -167,7 +171,18 @@ const bridge = new NtBridge({
 const scheduler = new BroadcastScheduler({
     store,
     getActiveAccount: () => bridge.getAuth().uin,
-    sendMessage: (kind, peer, text, uid) => bridge.sendTextMessage(kind, peer, text, uid),
+    prepareCard: (run, canSend) => composeCard(bridge, run, canSend),
+    async sendMessage(kind, peer, message, uid, canSend) {
+        if (typeof message === "string") return bridge.sendTextMessage(kind, peer, message, uid, canSend);
+        if (message.type === "forward") return bridge.sendElement(kind, peer, message, uid, canSend);
+        let media;
+        try {
+            media = await files.element(message, bridge);
+        } catch (err) {
+            throw new RejectedError(err.message);
+        }
+        return bridge.sendElement(kind, peer, media, uid, canSend);
+    },
     RejectedError,
     onStateChanged: (event) => {
         broadcastToWindows("qq_broadcast:state_changed", {
@@ -179,6 +194,10 @@ const scheduler = new BroadcastScheduler({
 
 bridge.init();
 scheduler.start();
+
+require("./greeting_ipc").install({ dataDir, bridge, scheduler, store, requireAccount,
+    onChange: (id, revision) => broadcastToWindows("qq_broadcast:greeting_changed", { id, revision }),
+});
 
 // Subscribe to live category changes from qq_group_categories if loaded now or shortly after
 let _gcSubscribed = false;
@@ -217,7 +236,64 @@ ipcMain.handle("qq_broadcast:reportAuth", (event, info) => {
     });
 });
 
-ipcMain.handle("qq_broadcast:getState", async () => {
+function checkSettings(sender) {
+    const url = new URL(sender.getURL());
+    if (!["app:", "file:", "local:"].includes(url.protocol) || !url.hash.includes("setting")) {
+        throw new Error("请在 QQ 设置中的群发助手选择内容。");
+    }
+}
+
+for (const action of ["listStickers", "previewSticker", "pickStickers"]) {
+    ipcMain.handle("qq_broadcast:" + action, async ({ sender }, input) => {
+        checkSettings(sender);
+        return stickers[action](sender, await requireAccount(), input);
+    });
+}
+
+ipcMain.handle("qq_broadcast:loadChats", async ({ sender }) => {
+    checkSettings(sender);
+    const account = await requireAccount();
+    return records.loadChats(sender, account, bridge.getChatWindows(), async () => {
+        if (bridge.sessionUid) return bridge.verifySessionAccount();
+        const { auth } = await bridge.probeMainWindowStore();
+        return auth?.uin && auth.uin === bridge.getAuth().uin ? auth.uin : "";
+    });
+});
+
+ipcMain.handle("qq_broadcast:selectRecords", async ({ sender }, { token, indices }) => {
+    const account = await requireAccount();
+    return files.grant(sender, account, records.selection(sender, account, token, indices));
+});
+
+ipcMain.handle("qq_broadcast:pickAttachments", async ({ sender }) => {
+    const account = await requireAccount();
+    const result = await dialog.showOpenDialog(BrowserWindow.fromWebContents(sender), {
+        title: "选择附件", properties: ["openFile", "multiSelections"],
+    });
+    return Promise.all(result.filePaths.map(async f => files.grant(sender, account, await files.describe(f, /\.(png|jpe?g|gif|webp|bmp)$/i.test(f) ? "image" : "file"))));
+});
+
+ipcMain.handle("qq_broadcast:importDraft", async ({ sender }) => {
+    const account = await requireAccount();
+    const win = BrowserWindow.fromWebContents(sender);
+    const result = await dialog.showOpenDialog(win, {
+        title: "导入任务草稿", properties: ["openFile"], filters: [{ name: "JSON 草稿", extensions: ["json"] }],
+    });
+    if (result.canceled) return null;
+    const draft = await files.readDraft(result.filePaths[0], account, store.getLists(account), store.getContacts(account).contacts);
+    if (draft.attachments.length) {
+        const consent = await dialog.showMessageBox(win, {
+            type: "question", buttons: ["取消", "加入草稿"], defaultId: 0, cancelId: 0,
+            message: "确认允许草稿使用以下本机文件？",
+            detail: draft.attachments.map(f => (f.type === "voice" ? "[语音] " : f.type === "image" ? "[图片] " : "[文件] ") + f.path).join("\n"),
+        });
+        if (consent.response !== 1) return null;
+    }
+    draft.attachments = draft.attachments.map(f => files.grant(sender, account, f));
+    return draft;
+});
+
+ipcMain.handle("qq_broadcast:getState", async ({ sender }) => {
     trySubscribeGroupCategories();
     const auth = await bridge.ensureAuth();
     const account = auth.uin;
@@ -247,7 +323,10 @@ ipcMain.handle("qq_broadcast:getState", async () => {
         contactsUpdatedAt: updatedAt,
         groupCategories: loadGroupCategoriesMeta(account),
         lists: store.getLists(account),
-        tasks: store.getTasks(account),
+        voiceReady: Boolean(globalThis.__qqVoiceV1?.prepare),
+        tasks: store.getTasks(account).map(t => ({
+            ...t, messages: t.messages.map(m => typeof m === "string" ? m : files.grant(sender, account, m)),
+        })),
         history: store.getHistory(account),
     };
 });
@@ -273,9 +352,27 @@ ipcMain.handle("qq_broadcast:removeList", async (_e, { listId, deleteTasks }) =>
     return store.removeList(account, listId, { deleteTasks: Boolean(deleteTasks) });
 });
 
+async function confirmMerge(sender, account, messages, scheduled) {
+    if (messages.length < 2 || messages.some(m => m.type === "forward")) {
+        throw new Error("请选择至少两条新内容，已有聊天记录请单独转发。");
+    }
+    const answer = await dialog.showMessageBox(BrowserWindow.fromWebContents(sender), {
+        type: "question", buttons: ["取消", scheduled ? "保存合并任务" : "确认合并发送"], defaultId: 0, cancelId: 0,
+        message: "允许先将 " + messages.length + " 条素材发送到自己的 QQ 会话？",
+        detail: "账号 " + account + "。" + (scheduled ? "任务每次触发时" : "本批次开始时") +
+            "会先发给自己一份，保留聊天记录并可能同步到其他设备。全部准备好后才向每位收件人发送一张合并卡片。",
+    });
+    if (answer.response !== 1) throw new Error("已取消合并。");
+}
+
 ipcMain.handle("qq_broadcast:saveTask", async (_e, payload) => {
     const account = await requireAccount();
-    return store.saveTask(account, payload || {});
+    if (payload.expectedAccount && payload.expectedAccount !== account) throw new Error("账号已切换，请重试。");
+    const messages = payload.parts ? await files.collectParts(_e.sender, account, payload.parts)
+        : await files.collect(_e.sender, account, payload.messages, payload.attachments);
+    if (payload.merge) await confirmMerge(_e.sender, account, messages, true);
+    if (account !== bridge.getAuth().uin) throw new Error("账号已切换，请重试。");
+    return store.saveTask(account, { ...payload, messages });
 });
 
 ipcMain.handle("qq_broadcast:toggleTask", async (_e, { taskId }) => {
@@ -289,10 +386,14 @@ ipcMain.handle("qq_broadcast:deleteTask", async (_e, { taskId }) => {
     return { ok: true };
 });
 
-ipcMain.handle("qq_broadcast:startBroadcast", async (_e, { title, members, rawText }) => {
+ipcMain.handle("qq_broadcast:startBroadcast", async (_e, { title, members, rawText, attachments, parts, merge, expectedAccount }) => {
     const account = await requireAccount();
-    const messages = parseMessages(rawText);
-    const run = store.enqueue(account, title || "手动群发", members, messages, null);
+    if (expectedAccount && expectedAccount !== account) throw new Error("登录账号已切换，请重新核对收件人。");
+    const messages = parts ? await files.collectParts(_e.sender, account, parts)
+        : await files.collect(_e.sender, account, rawText?.trim() ? parseMessages(rawText) : [], attachments);
+    if (merge) await confirmMerge(_e.sender, account, messages, false);
+    if (account !== bridge.getAuth().uin) throw new Error("账号已切换，请重试。");
+    const run = store.enqueue(account, title || "手动群发", members, messages, null, merge);
     scheduler.scheduleRun(account, run.id);
     return run;
 });
