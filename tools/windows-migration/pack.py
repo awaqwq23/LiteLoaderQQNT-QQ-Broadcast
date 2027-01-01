@@ -1,4 +1,4 @@
-"""Build a private Windows migration kit. Pass a clean output folder with the two vendor downloads."""
+"""Build a private Windows migration kit from a verified client package and the upstream loader ZIP."""
 from pathlib import Path
 from zipfile import ZipFile, ZIP_DEFLATED
 import hashlib
@@ -16,11 +16,16 @@ def sha(file):
 
 kit = Path(sys.argv[1]).resolve()
 plugins = Path(os.environ["APPDATA"]) / "LiteLoaderQQNT" / "plugins"
-client = kit / "QQ9.9.38.55173_x64.exe"
+client = kit / "QQ-9.9.36.53644-x64.zip"
 loader = kit / "LiteLoaderQQNT-1.4.1.zip"
-# Pinned to the WinGet Tencent.QQ.NT manifest and the upstream release asset.
-if sha(client) != "210da461038eed54d757084d74cc9bee4a2f04ca4fbecab91d332b0b3b627e45":
-    raise ValueError("Unexpected QQ installer")
+# Private same-version file backup or the original WinGet package. Never archive a running client.
+if client.exists():
+    if sha(client) != "e6dece9beb9014fefe6758f453bc8216930355187ea4826568b141061c30fc3b":
+        raise ValueError("Unexpected client backup")
+else:
+    client = kit / "QQ9.9.38.55173_x64.exe"
+    if sha(client) != "210da461038eed54d757084d74cc9bee4a2f04ca4fbecab91d332b0b3b627e45":
+        raise ValueError("Unexpected QQ installer")
 if sha(loader) != "3b2d9b7214bdfef16d5007b1f277a9f70688785ba11fc03ef091aa8214cdc343":
     raise ValueError("Unexpected LiteLoader archive")
 
