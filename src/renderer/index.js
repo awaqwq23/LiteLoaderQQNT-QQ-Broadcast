@@ -86,6 +86,24 @@ function el(tag, attrs = {}, ...children) {
     return node;
 }
 
+// QQ settings may scroll several levels above the plugin. Restore after synchronous DOM replacement.
+function rememberScroll(host) {
+    const parents = [];
+    for (let node = host; node; node = node.parentElement || node.getRootNode().host) {
+        if (node.scrollTop) parents.push([node, node.scrollTop]);
+    }
+    const lists = [".qqb-tree", ".qqb-selected-chips", ".qqb-modal", ".qqg-list", ".qqg-issues"]
+        .map(selector => [selector, Array.from(host.querySelectorAll(selector), item => item.scrollTop)]);
+    return () => {
+        for (const [selector, offsets] of lists) {
+            host.querySelectorAll(selector).forEach((item, i) => {
+                if (offsets[i] != null) item.scrollTop = offsets[i];
+            });
+        }
+        for (const [node, top] of parents) node.scrollTop = top;
+    };
+}
+
 function contactKey(c) {
     return `${c.kind}:${c.peer}`;
 }
@@ -782,6 +800,7 @@ export const onSettingWindowCreated = async (view) => {
         }
 
         function refreshComposeSelectionUI() {
+            const restore = rememberScroll(root);
             leftTitleEl.textContent = `选择接收对象（已选 ${ui.selectedKeys.size}）`;
             groupModeHost.innerHTML = "";
             const modeBar = renderGroupModeBar(ui.kindFilter, refreshComposeSelectionUI);
@@ -822,6 +841,7 @@ export const onSettingWindowCreated = async (view) => {
                 );
             }
             updateComposeStats();
+            restore();
         }
 
         const filterBar = el(
@@ -1103,6 +1123,7 @@ export const onSettingWindowCreated = async (view) => {
             );
 
             function refreshEditAddTree() {
+                const restore = rememberScroll(root);
                 addBtn.textContent = `加入勾选（${ui.editingListAddKeys.size}）`;
                 addBtn.disabled = ui.editingListAddKeys.size === 0;
                 editGroupModeHost.innerHTML = "";
@@ -1119,6 +1140,7 @@ export const onSettingWindowCreated = async (view) => {
                         refreshEditAddTree
                     )
                 );
+                restore();
             }
 
             const editSearchInput = createImeSearchInput({
@@ -1830,6 +1852,7 @@ export const onSettingWindowCreated = async (view) => {
 
     // --- Main render ---
     function render() {
+        const restore = rememberScroll(root);
         root.innerHTML = "";
         const s = ui.state;
         const auth = s?.auth || {};
@@ -1939,7 +1962,10 @@ export const onSettingWindowCreated = async (view) => {
                 root.appendChild(loading);
                 import("local:///" + pluginPath + "/src/renderer/greetings.js").then(({ greetingPanel }) => {
                     if (!root.contains(loading) || ui.tab !== "greetings" || ui.state.auth.uin !== auth.uin) return;
-                    greetings = greetingPanel({ api, el, state: () => ui.state });
+                    greetings = greetingPanel({
+                        api, el, state: () => ui.state, contactKey, groupContactsByCategory,
+                        renderContactTree, rememberScroll, createImeSearchInput,
+                    });
                     loading.replaceWith(greetings.host);
                 }).catch(err => { loading.textContent = "无法打开专属祝福：" + err.message; });
             }
@@ -1973,6 +1999,7 @@ export const onSettingWindowCreated = async (view) => {
                 )
             );
         }
+        restore();
     }
 
     await reloadState();
