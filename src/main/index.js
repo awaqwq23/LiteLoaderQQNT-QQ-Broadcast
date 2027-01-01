@@ -6,6 +6,7 @@ const { ipcMain, BrowserWindow, dialog } = require("electron");
 const { BroadcastStore, parseMessages } = require("./store");
 const { NtBridge, RejectedError, nativeGroupCategoryFromRole } = require("./nt_bridge");
 const files = require("./attachments");
+const records = require("./chat_records");
 const { BroadcastScheduler } = require("./scheduler");
 const { importFromLegacyDb, defaultLegacyDbPath } = require("./importer");
 
@@ -170,9 +171,10 @@ const scheduler = new BroadcastScheduler({
     getActiveAccount: () => bridge.getAuth().uin,
     async sendMessage(kind, peer, message, uid, canSend) {
         if (typeof message === "string") return bridge.sendTextMessage(kind, peer, message, uid, canSend);
+        if (message.type === "forward") return bridge.sendElement(kind, peer, message, uid, canSend);
         let media;
         try {
-            media = await files.element(message);
+            media = await files.element(message, bridge);
         } catch (err) {
             throw new RejectedError(err.message);
         }
@@ -227,12 +229,25 @@ ipcMain.handle("qq_broadcast:reportAuth", (event, info) => {
     });
 });
 
+ipcMain.handle("qq_broadcast:loadChats", async ({ sender }) => {
+    const url = new URL(sender.getURL());
+    if (!["app:", "file:", "local:"].includes(url.protocol) || !url.hash.includes("setting")) {
+        throw new Error("请在 QQ 设置中的群发助手选择聊天记录。");
+    }
+    return records.loadChats(sender, await requireAccount(), bridge.getChatWindows());
+});
+
+ipcMain.handle("qq_broadcast:selectRecords", async ({ sender }, { token, indices }) => {
+    const account = await requireAccount();
+    return files.grant(sender, account, records.selection(sender, account, token, indices));
+});
+
 ipcMain.handle("qq_broadcast:pickAttachments", async ({ sender }) => {
     const account = await requireAccount();
     const result = await dialog.showOpenDialog(BrowserWindow.fromWebContents(sender), {
         title: "选择附件", properties: ["openFile", "multiSelections"],
     });
-    return Promise.all(result.filePaths.map(async f => files.grant(sender, account, await files.describe(f))));
+    return Promise.all(result.filePaths.map(async f => files.grant(sender, account, await files.describe(f, /\.(png|jpe?g|gif|webp|bmp)$/i.test(f) ? "image" : "file"))));
 });
 
 ipcMain.handle("qq_broadcast:importDraft", async ({ sender }) => {
@@ -247,7 +262,7 @@ ipcMain.handle("qq_broadcast:importDraft", async ({ sender }) => {
         const consent = await dialog.showMessageBox(win, {
             type: "question", buttons: ["取消", "加入草稿"], defaultId: 0, cancelId: 0,
             message: "确认允许草稿使用以下本机文件？",
-            detail: draft.attachments.map(f => (f.type === "voice" ? "[语音] " : "[文件] ") + f.path).join("\n"),
+            detail: draft.attachments.map(f => (f.type === "voice" ? "[语音] " : f.type === "image" ? "[图片] " : "[文件] ") + f.path).join("\n"),
         });
         if (consent.response !== 1) return null;
     }

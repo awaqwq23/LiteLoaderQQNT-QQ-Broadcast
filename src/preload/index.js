@@ -3,6 +3,8 @@
 const { contextBridge, ipcRenderer } = require("electron");
 
 contextBridge.exposeInMainWorld("qq_broadcast", {
+    loadChats: () => ipcRenderer.invoke("qq_broadcast:loadChats"),
+    selectRecords: payload => ipcRenderer.invoke("qq_broadcast:selectRecords", payload),
     pickAttachments: () => ipcRenderer.invoke("qq_broadcast:pickAttachments"),
     importDraft: () => ipcRenderer.invoke("qq_broadcast:importDraft"),
     reportAuth: (info) => ipcRenderer.invoke("qq_broadcast:reportAuth", info),

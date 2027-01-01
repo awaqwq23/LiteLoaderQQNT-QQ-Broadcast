@@ -56,7 +56,14 @@ function cleanMessagesForStore(messages) {
     if (!Array.isArray(messages)) return parseMessages(messages);
     return messages.map(m => {
         if (typeof m === "string") return m.trim();
-        if (!["file", "voice"].includes(m?.type) || !path.isAbsolute(m.path || "") || !m.size || !m.mtimeMs) {
+        if (m?.type === "forward") {
+            if (![1, 2].includes(m.srcContact?.chatType) || !m.srcContact.peerUid || !Array.isArray(m.msgInfos)
+                || !m.msgInfos.length || !m.msgInfos.every(info => /^[1-9]\d*$/.test(info.msgId))) {
+                throw new Error("聊天记录无效，请重新选择。");
+            }
+            return { type: "forward", title: m.title, srcContact: m.srcContact, msgInfos: m.msgInfos };
+        }
+        if (!["file", "image", "voice"].includes(m?.type) || !path.isAbsolute(m.path || "") || !m.size || !m.mtimeMs) {
             throw new Error("附件无效，请重新选择。");
         }
         return { type: m.type, path: m.path, size: m.size, mtimeMs: m.mtimeMs };
@@ -65,7 +72,8 @@ function cleanMessagesForStore(messages) {
 
 function preview(message) {
     if (typeof message === "string") return message.slice(0, 80);
-    return (message.type === "voice" ? "[语音] " : "[文件] ") + path.basename(message.path);
+    if (message.type === "forward") return "[聊天记录] " + message.title + " · " + message.msgInfos.length + " 条";
+    return (message.type === "voice" ? "[语音] " : message.type === "image" ? "[图片] " : "[文件] ") + path.basename(message.path);
 }
 
 function isValidClock(value) {

@@ -8,9 +8,9 @@ async function main([command, arg, file, out, kind, peer]) {
     if (command === "export" && arg && file && !out) {
         return { output: await saveAudio(path.resolve(arg), path.resolve(file)) };
     }
-    if (command !== "draft" || !["voice", "file"].includes(arg) || !file || !out || !/\.json$/i.test(out)
+    if (command !== "draft" || !["voice", "file", "image"].includes(arg) || !file || !out || !/\.json$/i.test(out)
         || ((kind || peer) && (!["friend", "group"].includes(kind) || !/^\d+$/.test(peer)))) {
-        throw new Error("node cli.cjs export <输入音频> <输出文件>  或  node cli.cjs draft <voice|file> <文件> <草稿.json> [friend|group 号码]");
+        throw new Error("node cli.cjs export <输入音频> <输出文件>  或  node cli.cjs draft <voice|file|image> <文件> <草稿.json> [friend|group 号码]");
     }
     const input = path.resolve(file);
     const stat = await fs.lstat(input);

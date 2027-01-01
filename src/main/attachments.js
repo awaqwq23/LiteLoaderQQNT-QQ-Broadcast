@@ -17,9 +17,9 @@ function grant(sender, account, file) {
 }
 
 async function describe(filePath, type = "file") {
-    if (!["file", "voice"].includes(type) || typeof filePath !== "string" || !path.isAbsolute(filePath)
+    if (!["file", "voice", "image"].includes(type) || typeof filePath !== "string" || !path.isAbsolute(filePath)
         || /^[\\/]{2}/.test(filePath) || filePath.slice(path.parse(filePath).root.length).includes(":")) {
-        throw new Error("请指定本机文件的绝对路径和 file 或 voice 类型。");
+        throw new Error("请指定本机文件的绝对路径和 file、image 或 voice 类型。");
     }
     const stat = await fs.lstat(filePath);
     if (!stat.isFile() || !stat.size) throw new Error("附件为空或不是普通文件：" + filePath);
@@ -45,6 +45,11 @@ async function collect(sender, account, texts, attachments = []) {
     for (const item of attachments) {
         const ref = grants.get(sender)?.get(item.token);
         if (!ref || ref.account !== account) throw new Error("附件选择已失效，请重新选择。");
+        if (ref.file.type === "forward") {
+            result.push(ref.file);
+            continue;
+        }
+        if (!["file", "image", "voice"].includes(item.type)) throw new Error("附件类型无效。");
         const file = await verify({ ...ref.file, type: item.type });
         if (file.type === "voice") await globalThis.__qqVoiceV1.prepare(file.path);
         result.push(file);
@@ -52,8 +57,9 @@ async function collect(sender, account, texts, attachments = []) {
     return result;
 }
 
-async function element(file) {
+async function element(file, bridge) {
     await verify(file);
+    if (file.type === "image") return bridge.preparePicture(file.path);
     if (file.type === "voice") return globalThis.__qqVoiceV1.prepare(file.path);
     return {
         elementType: 3, elementId: "",

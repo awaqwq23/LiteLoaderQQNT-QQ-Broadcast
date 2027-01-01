@@ -21,10 +21,22 @@
 
 ## 文件与语音
 
-- **QQ 群发助手 1.2**：支持手动与定时群发，发送顺序为先文字、再附件，附件可逐个勾选作为语音发送。
+- **QQ 群发助手 1.3**：支持手动与定时群发，发送顺序为先文字、再附件，附件可逐个勾选作为语音发送。
 - **Windows QQ 语音助手（`qq_voice`）**：支持独立安装。两个插件均依赖 `ipc_interceptor`，安装或更新后需重启 QQ 生效。
 - **语音发送**：打开 QQ 语音助手设置页，或在聊天窗口按 `Ctrl+Alt+V`，选择好友/群与本机音频文件（最长 60 秒），确认后发送。
 - **语音导出**：播放语音后，在语音气泡上 `Shift+右键` 即可导出为 MP4（仅含 AAC 音轨）、M4A、MP3、WAV 或 SILK。
+
+### 图片与聊天记录
+
+手动任务和定时任务均支持直发图片与合并转发聊天记录。
+
+点击“添加文件”后，PNG、JPG、JPEG、GIF、WebP、BMP 会默认作为图片直接发送，并在聊天气泡中预览，也可以逐个改为“作为文件”发送。JSON 附件中的 `type` 支持 `image` 或 `file`，也可直接运行下面这行命令生成一份含图片的任务草稿。
+
+```
+node qq_voice/cli.cjs draft image C:\media\photo.png task.json
+```
+
+合并转发会读取已有消息。先在 QQ 主窗口或独立窗口打开来源会话并滚动到想要转发的消息，再到群发助手点击“选聊天记录”，选择会话和同一会话内的多条消息，发送时会按时间合并成一张聊天记录卡片。单选已有的聊天记录卡片时，可直接转发该卡片。新写的正文和添加的附件会另外发出。原消息失效或 QQ 拒绝时，不会改成逐条发送。
 
 ### 源码构建
 
@@ -71,7 +83,7 @@ node qq_voice/cli.cjs export C:\media\a.amr out.mp4
 
 - `version`：固定为 `1`。
 - `text`：文字内容字符串；`listId`：收件名单页显示的数字 ID。
-- `attachments`：附件数组，每项 `type` 为 `file` 或 `voice`，`path` 为本机绝对路径。
+- `attachments`：附件数组，每项 `type` 为 `file`、`image` 或 `voice`，`path` 为本机绝对路径。
 - `schedule`：定时配置，`clock` 为 `HH:mm`，`days` 为周一 `0` 到周日 `6` 的数组，`endClock` 可省略。
 - 手动草稿请省略 `schedule`，并用 `recipients` 数组代替 `listId`，每项包含 `kind`（`friend` 或 `group`）与 `peer`（字符串格式的 QQ 号或群号）。
 

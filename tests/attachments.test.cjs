@@ -50,3 +50,64 @@ test("file grants, draft import, scheduled delivery and changed attachments", as
     await fs.writeFile(file, "changed");
     await assert.rejects(files.element(messages[1]), /已变更/);
 });
+
+test("picture payload and native forwarding use the selected account, source and order", async t => {
+    const records = require("../src/main/chat_records");
+    const vm = require("node:vm");
+    const account = "10001", sender = {};
+    const windowFor = uin => ({ webContents: { executeJavaScript: script => {
+        const curMsgs = ["12", "11"].map(msgId => ({ msgId, chatType: 2, peerUid: "23456", msgTime: Number(msgId),
+            sendNickName: "Test " + msgId, elements: [{ textElement: { content: "private preview" } }] }));
+        const state = { common_Auth: { authData: { uin } }, aio_chatMsgArea: { msgListRef: { curMsgs } } };
+        const app = { __vue_app__: { config: { globalProperties: { $store: { state } } } } };
+        return vm.runInNewContext(script, { document: { getElementById: () => app, querySelectorAll: () => [] } });
+    } } });
+    assert.deepEqual(await records.loadChats(sender, account, [windowFor("20002")]), []);
+    const [chat] = await records.loadChats(sender, account, [windowFor(account)]);
+    assert.throws(() => records.selection(sender, "20002", chat.token, [0]), /失效/);
+    const card = records.selection(sender, account, chat.token, [1, 0]);
+    const grant = files.grant(sender, account, card);
+    const [approved] = await files.collect(sender, account, [], [{ ...grant, msgInfos: [] }]);
+    assert.deepEqual(approved.msgInfos.map(m => m.msgId), ["11", "12"]);
+    assert.ok(!JSON.stringify(approved).includes("private preview"));
+
+    const Module = require("node:module");
+    const load = Module._load;
+    let bridge;
+    try {
+        Module._load = function (name, ...args) { return name === "electron" ? {} : load.call(this, name, ...args); };
+        const { NtBridge } = require("../src/main/nt_bridge");
+        bridge = new NtBridge();
+    } finally { Module._load = load; }
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "qq-picture-"));
+    t.after(() => fs.rm(dir, { recursive: true, force: true }));
+    const input = path.join(dir, "image.gif");
+    await fs.writeFile(input, Buffer.from("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==", "base64"));
+    const calls = [];
+    bridge.invokeNt = async (cmd, [payload]) => {
+        if (cmd.endsWith("/copyFileWithDelExifInfo")) return { newPath: payload.sourcePath, md5: "abc" };
+        if (cmd === "getImageSizeFromPath") return { width: 1, height: 1 };
+        if (cmd === "getFileType") return { ext: "gif" };
+        calls.push({ cmd, payload });
+        return { result: 0 };
+    };
+    const image = await files.describe(input, "image");
+    const store = new BroadcastStore(path.join(dir, "test.json"));
+    const run = store.enqueue(account, "delivery", [{ peer: "12345", kind: "friend" }], [image, approved]);
+    assert.equal(run.items.length, 2);
+    const pic = await files.element(run.messages[0], bridge);
+    assert.equal(pic.elementType, 2);
+    assert.equal(pic.picElement.picType, 2000);
+    assert.equal((await files.element({ ...image, type: "file" })).elementType, 3);
+    await bridge.sendElement("friend", "12345", run.messages[1], "u_test");
+    assert.equal(calls[0].cmd, "nodeIKernelMsgService/multiForwardMsgWithComment");
+    assert.equal(calls[0].payload.srcContact.peerUid, "23456");
+    assert.equal(calls[0].payload.dstContact.peerUid, "u_test");
+    await bridge.sendElement("group", "34567", records.selection(sender, account, chat.token, [0]));
+    assert.equal(calls[1].cmd, "nodeIKernelMsgService/forwardMsgWithComment");
+    assert.deepEqual(calls[1].payload.msgIds, ["11"]);
+    assert.equal(calls[1].payload.dstContacts[0].peerUid, "34567");
+    bridge.invokeNt = async cmd => { calls.push({ cmd }); return { result: 1 }; };
+    await assert.rejects(bridge.sendElement("group", "34567", card), /错误码/);
+    assert.equal(calls.length, 3);
+});

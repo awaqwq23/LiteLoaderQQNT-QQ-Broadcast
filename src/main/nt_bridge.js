@@ -1,6 +1,8 @@
 "use strict";
 
 const crypto = require("node:crypto");
+const path = require("node:path");
+const fs = require("node:fs/promises");
 const { ipcMain, webContents, BrowserWindow } = require("electron");
 
 class RejectedError extends Error {
@@ -395,7 +397,7 @@ class NtBridge {
         return { ...this.auth };
     }
 
-    _getMainWindows() {
+    getChatWindows() {
         const wins = [];
         try {
             const all = BrowserWindow.getAllWindows();
@@ -415,7 +417,7 @@ class NtBridge {
     }
 
     async probeMainWindowStore() {
-        const wins = this._getMainWindows();
+        const wins = this.getChatWindows();
         let best = { auth: null, friends: [], groups: [] };
         for (const win of wins) {
             try {
@@ -458,7 +460,7 @@ class NtBridge {
         if (this.primaryWebContentsId && !candidates.includes(this.primaryWebContentsId)) {
             candidates.push(this.primaryWebContentsId);
         }
-        for (const win of this._getMainWindows()) {
+        for (const win of this.getChatWindows()) {
             if (!candidates.includes(win.webContents.id)) candidates.push(win.webContents.id);
         }
         try {
@@ -777,6 +779,32 @@ class NtBridge {
         return "";
     }
 
+    async preparePicture(input) {
+        // Use the same QQ media copy as pasting an image. The copy may differ in size after stripping EXIF.
+        const copy = await this.invokeNt("nodeIKernelMsgService/copyFileWithDelExifInfo",
+            [{ sourcePath: input, elementSubType: 0 }, null]);
+        if (!copy?.newPath || !copy.md5) throw new Error("QQ 无法准备图片，请检查格式或选择作为文件发送。");
+        const sourcePath = copy.newPath;
+        const fileApi = { eventName: "FileApi" };
+        const [dimensions, type, stat] = await Promise.all([
+            this.invokeNt("getImageSizeFromPath", [sourcePath], fileApi),
+            this.invokeNt("getFileType", [sourcePath], fileApi),
+            fs.stat(sourcePath),
+        ]);
+        if (!(dimensions?.width > 0 && dimensions?.height > 0 && stat.size > 0)) {
+            throw new Error("图片无法解码，请选择其他图片或作为文件发送。");
+        }
+        return {
+            elementType: 2, elementId: "",
+            picElement: {
+                sourcePath, md5HexStr: copy.md5, fileSize: String(stat.size), fileName: path.basename(sourcePath),
+                picWidth: dimensions.width, picHeight: dimensions.height, original: true,
+                picType: type?.ext === "gif" ? 2000 : 1000, picSubType: 0,
+                thumbPath: null, fileUuid: "", fileSubId: "", thumbFileSize: 0, summary: "",
+            },
+        };
+    }
+
     async sendTextMessage(kind, peer, text, knownUid = "", canSend) {
         const content = String(text || "");
         if (!content.trim()) {
@@ -805,24 +833,23 @@ class NtBridge {
             throw new RejectedError("无效的接收对象类型");
         }
 
-        const payload = [
-            {
-                msgId: "0",
-                peer: {
-                    chatType,
-                    peerUid,
-                    guildId: "",
-                },
-                msgElements: [element],
-                msgAttributeInfos: new Map(),
-            },
-            null,
-        ];
-
+        const contact = { chatType, peerUid, guildId: "" };
+        const msgAttributeInfos = new Map();
+        let method = "sendMsg";
+        let request = { msgId: "0", peer: contact, msgElements: [element], msgAttributeInfos };
+        if (element.type === "forward") {
+            const { srcContact, msgInfos } = element;
+            if (msgInfos.length === 1) {
+                method = "forwardMsgWithComment";
+                request = { srcContact, dstContacts: [contact], msgIds: [msgInfos[0].msgId], commentElements: [], msgAttributeInfos };
+            } else {
+                method = "multiForwardMsgWithComment";
+                request = { srcContact, dstContact: contact, msgInfos, commentElements: [], msgAttributeInfos };
+            }
+        }
         if (!canSend()) throw new RejectedError("已停止发送或登录账号已变更");
-        const res = await this.invokeNt("nodeIKernelMsgService/sendMsg", payload, {
-            wait: true,
-            timeoutMs: 15000,
+        const res = await this.invokeNt("nodeIKernelMsgService/" + method, [request, null], {
+            wait: true, timeoutMs: method === "sendMsg" ? 15000 : 30000,
         });
 
         if (res && typeof res === "object" && "result" in res) {
@@ -831,7 +858,7 @@ class NtBridge {
             }
             throw new RejectedError(`QQ 返回错误码 ${res.result}${res.errMsg ? `：${res.errMsg}` : ""}`);
         }
-        if (res === null || res === undefined) {
+        if (res === null || res === undefined || method !== "sendMsg") {
             throw new UncertainError("未收到 QQ 发送回执；消息可能已发出，请核实聊天记录");
         }
         return "已提交发送";

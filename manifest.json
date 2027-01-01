@@ -3,8 +3,8 @@
     "type": "extension",
     "name": "QQ 群发助手",
     "slug": "qq_broadcast",
-    "description": "文字与文件群发、定时任务和 JSON 草稿导入。启用 QQ 语音助手后可发送语音。",
-    "version": "1.2.0",
+    "description": "支持文字、图片、文件、合并转发、定时群发和 JSON 草稿。启用 QQ 语音助手后可发送语音。",
+    "version": "1.3.0",
     "icon": "./icon.svg",
     "authors": [
         {

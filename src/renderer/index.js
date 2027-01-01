@@ -578,7 +578,10 @@ export const onSettingWindowCreated = async (view) => {
     // --- Tab 1: Compose & Send (with IME-safe persistent search & live partial updates) ---
     function label(m) {
         if (typeof m === "string") return m;
-        return (m.type === "voice" ? "[语音] " : "[文件] ") + m.path.split(/[\\/]/).pop();
+        if (m.type === "forward") {
+            return (m.msgInfos.length > 1 ? "[合并转发] " : "[转发] ") + m.title + " · " + m.msgInfos.length + " 条";
+        }
+        return (m.type === "voice" ? "[语音] " : m.type === "image" ? "[图片] " : "[文件] ") + m.path.split(/[\\/]/).pop();
     }
 
     async function importDraft() {
@@ -602,6 +605,72 @@ export const onSettingWindowCreated = async (view) => {
         } catch (err) { setNotice("err", err.message); }
     }
 
+    async function chooseRecords(form) {
+        let chats;
+        try { chats = await api.loadChats(); }
+        catch (err) { return setNotice("err", err.message); }
+        if (!chats.length) return setNotice("err", "请先在 QQ 主窗口或独立聊天窗口打开会话，滚动到要转发的消息后再试。");
+        const selected = new Set();
+        const rows = el("div", { style: "max-height:42vh;overflow:auto;display:grid;gap:6px" });
+        const submit = el("button", { class: "qqb-btn primary", disabled: true, onClick: async () => {
+            submit.disabled = true;
+            try {
+                const token = chats[Number(source.value)].token;
+                const chosen = await api.selectRecords({ token, indices: [...selected] });
+                form.attachments.push(chosen);
+                ui.modal = null;
+                render();
+            } catch (err) {
+                ui.modal = null;
+                setNotice("err", err.message);
+            }
+        } }, "请选择消息");
+        const update = () => {
+            submit.disabled = selected.size === 0;
+            submit.textContent = selected.size > 1 ? "合并为一张卡片（" + selected.size + " 条）" : selected.size ? "转发这一条" : "请选择消息";
+        };
+        function showRows() {
+            selected.clear();
+            update();
+            rows.replaceChildren(...chats[Number(source.value)].rows.map((row, i) => el("label",
+                { class: "qqb-row", style: "cursor:pointer;flex-wrap:nowrap;padding:6px;border-bottom:1px solid var(--qqb-border)" },
+                el("input", { type: "checkbox", onChange: e => {
+                    if (e.target.checked) selected.add(i); else selected.delete(i);
+                    update();
+                } }),
+                el("div", { style: "min-width:0;overflow-wrap:anywhere" },
+                    el("div", { class: "qqb-muted" }, row.senderShowName + (row.time ? " · " + new Date(row.time * 1000).toLocaleString() : "")),
+                    el("div", {}, row.summary)
+                )
+            )));
+        }
+        const source = el("select", { class: "qqb-select", onChange: showRows },
+            ...chats.map((c, i) => el("option", { value: String(i) }, c.title + "（" + c.rows.length + " 条）")));
+        showRows();
+        ui.modal = {
+            title: "选取已打开会话的聊天记录",
+            bodyEl: el("div", { style: "display:grid;gap:10px" }, source,
+                el("div", { class: "qqb-muted" }, "只显示已加载的消息。勾选多条将按时间合并，单选可直接转发现有聊天记录卡片。"), rows),
+            actions: [el("button", { class: "qqb-btn", onClick: () => { ui.modal = null; render(); } }, "取消"), submit],
+        };
+        render();
+        rows.scrollTop = rows.scrollHeight;
+    }
+
+    function deliveryMode(f) {
+        if (f.type === "forward") return null;
+        if (f.type === "image" || /\.(png|jpe?g|gif|webp|bmp)$/i.test(f.path)) {
+            return el("select", { class: "qqb-select", "aria-label": "图片发送方式", style: "width:auto",
+                onChange: e => { f.type = e.target.value; render(); } },
+                el("option", { value: "image", selected: f.type === "image" }, "直接发图片"),
+                el("option", { value: "file", selected: f.type === "file" }, "作为文件"));
+        }
+        return el("label", { class: "qqb-row" },
+            el("input", { type: "checkbox", checked: f.type === "voice", disabled: !ui.state?.voiceReady && f.type !== "voice",
+                onChange: e => { f.type = e.target.checked ? "voice" : "file"; render(); } }),
+            "作为语音");
+    }
+
     function attachmentEditor(form) {
         const files = form.attachments;
         return el("div", { style: "display:grid;gap:8px;min-width:0" },
@@ -612,19 +681,16 @@ export const onSettingWindowCreated = async (view) => {
                         render();
                     } catch (err) { setNotice("err", err.message); }
                 } }, "＋ 添加文件"),
+                el("button", { class: "qqb-btn sm", onClick: () => chooseRecords(form) }, "选聊天记录"),
                 form === ui && el("button", { class: "qqb-btn sm", onClick: importDraft }, "导入 JSON 草稿"),
                 el("span", { class: "qqb-muted" }, ui.state?.voiceReady ? "先发文字，再按顺序发附件。语音最长 60 秒。" : "启用 QQ 语音助手后可选语音。")
             ),
             ...files.map((f, i) => el("div", { class: "qqb-row" },
                 el("span", { title: f.path, style: "flex:1;min-width:80px;overflow-wrap:anywhere" }, label(f)),
-                el("label", { class: "qqb-row" },
-                    el("input", { type: "checkbox", checked: f.type === "voice", disabled: !ui.state?.voiceReady && f.type !== "voice",
-                        onChange: e => { f.type = e.target.checked ? "voice" : "file"; render(); } }),
-                    "作为语音"
-                ),
+                deliveryMode(f),
                 el("button", { class: "qqb-btn sm", onClick: () => { files.splice(i, 1); render(); } }, "移除")
             )),
-            files.length > 0 && form !== ui && el("div", { class: "qqb-muted" }, "定时任务会读取原路径。移动或修改文件后，请重新选择并保存。")
+            files.some(f => f.path) && form !== ui && el("div", { class: "qqb-muted" }, "定时任务会读取原路径。移动或修改文件后，请重新选择并保存。")
         );
     }
 
@@ -932,7 +998,7 @@ export const onSettingWindowCreated = async (view) => {
                 el("div", { class: "qqb-muted" }, `安全间隔：每条随机停顿 ${minSec} ~ ${maxSec} 秒，预计耗时约 ${avgDisplay} 秒`),
                 el("div", { style: "max-height:130px;overflow:auto;overflow-wrap:anywhere" },
                     members.map(m => (m.kind === "group" ? "群 " : "好友 ") + m.name + " (" + m.peer + ")").join("、"),
-                    ...attachments.map(f => el("div", {}, label(f) + " · " + f.path))),
+                    ...attachments.map(f => el("div", {}, label(f) + (f.path ? " · " + f.path : " · " + [...new Set(f.msgInfos.map(m => m.senderShowName))].join("、"))))),
                 el("div", { class: "qqb-muted" }, `首条预览：${label(messages[0]).slice(0, 100)}`)
             ),
             actions: [
