@@ -57,6 +57,13 @@ async function collect(sender, account, texts, attachments = []) {
     return result;
 }
 
+async function collectParts(sender, account, parts) {
+    if (!Array.isArray(parts)) throw new Error("消息顺序格式错误。");
+    const attachments = await collect(sender, account, [], parts.filter(m => typeof m !== "string"));
+    let index = 0;
+    return parts.map(m => typeof m === "string" ? m : attachments[index++]);
+}
+
 async function element(file, bridge) {
     await verify(file);
     if (file.type === "image") return bridge.preparePicture(file.path);
@@ -90,9 +97,19 @@ async function readDraft(filename, account, lists, contacts) {
         || !Array.isArray(s.days) || !s.days.length || s.days.some(d => !Number.isInteger(d) || d < 0 || d > 6))) {
         throw new Error("定时草稿需要有效的 listId、HH:mm 时间和星期数组（周一 0 至周日 6）。");
     }
-    const attachments = [];
-    for (const item of draft.attachments ?? []) attachments.push(await describe(item.path, item.type));
-    return { keys, text: draft.text || "", listId: list?.id, schedule: s, attachments };
+    if (draft.parts !== undefined && (!Array.isArray(draft.parts) || draft.text != null || draft.attachments != null)) {
+        throw new Error("parts 必须是有序数组，不能同时指定 text 或 attachments。");
+    }
+    const attachments = [], order = [];
+    for (const item of draft.parts ?? draft.attachments ?? []) {
+        if (draft.parts && typeof item === "string") order.push(item);
+        else {
+            order.push(attachments.length);
+            attachments.push(await describe(item.path, item.type));
+        }
+    }
+    return { keys, text: draft.text || "", listId: list?.id, schedule: s, attachments,
+        order: draft.parts ? order : undefined, merge: draft.merge === true };
 }
 
-module.exports = { grant, describe, collect, element, readDraft };
+module.exports = { grant, describe, collect, collectParts, element, readDraft };

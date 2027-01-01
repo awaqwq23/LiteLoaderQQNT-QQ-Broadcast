@@ -805,16 +805,20 @@ class NtBridge {
         };
     }
 
-    async sendTextMessage(kind, peer, text, knownUid = "", canSend) {
+    textElement(text) {
         const content = String(text || "");
         if (!content.trim()) {
             throw new RejectedError("发送内容不能为空");
         }
-        return this.sendElement(kind, peer, {
+        return {
             elementType: 1,
             elementId: "",
             textElement: { content, atType: 0, atUid: "", atTinyId: "", atNtUid: "" },
-        }, knownUid, canSend);
+        };
+    }
+
+    async sendTextMessage(kind, peer, text, knownUid = "", canSend) {
+        return this.sendElement(kind, peer, this.textElement(text), knownUid, canSend);
     }
 
     async sendElement(kind, peer, element, knownUid = "", canSend = () => true) {

@@ -7,6 +7,7 @@ const { BroadcastStore, parseMessages } = require("./store");
 const { NtBridge, RejectedError, nativeGroupCategoryFromRole } = require("./nt_bridge");
 const files = require("./attachments");
 const records = require("./chat_records");
+const { composeCard } = require("./compose_card");
 const { BroadcastScheduler } = require("./scheduler");
 const { importFromLegacyDb, defaultLegacyDbPath } = require("./importer");
 
@@ -169,6 +170,7 @@ const bridge = new NtBridge({
 const scheduler = new BroadcastScheduler({
     store,
     getActiveAccount: () => bridge.getAuth().uin,
+    prepareCard: (run, canSend) => composeCard(bridge, run, canSend),
     async sendMessage(kind, peer, message, uid, canSend) {
         if (typeof message === "string") return bridge.sendTextMessage(kind, peer, message, uid, canSend);
         if (message.type === "forward") return bridge.sendElement(kind, peer, message, uid, canSend);
@@ -329,9 +331,25 @@ ipcMain.handle("qq_broadcast:removeList", async (_e, { listId, deleteTasks }) =>
     return store.removeList(account, listId, { deleteTasks: Boolean(deleteTasks) });
 });
 
+async function confirmMerge(sender, account, messages, scheduled) {
+    if (messages.length < 2 || messages.some(m => m.type === "forward")) {
+        throw new Error("请选择至少两条新内容，已有聊天记录请单独转发。");
+    }
+    const answer = await dialog.showMessageBox(BrowserWindow.fromWebContents(sender), {
+        type: "question", buttons: ["取消", scheduled ? "保存合并任务" : "确认合并发送"], defaultId: 0, cancelId: 0,
+        message: "允许先将 " + messages.length + " 条素材发送到自己的 QQ 会话？",
+        detail: "账号 " + account + "。" + (scheduled ? "任务每次触发时" : "本批次开始时") +
+            "会先发给自己一份，保留聊天记录并可能同步到其他设备。全部准备好后才向每位收件人发送一张合并卡片。",
+    });
+    if (answer.response !== 1) throw new Error("已取消合并。");
+}
+
 ipcMain.handle("qq_broadcast:saveTask", async (_e, payload) => {
     const account = await requireAccount();
-    const messages = await files.collect(_e.sender, account, payload.messages, payload.attachments);
+    if (payload.expectedAccount && payload.expectedAccount !== account) throw new Error("账号已切换，请重试。");
+    const messages = payload.parts ? await files.collectParts(_e.sender, account, payload.parts)
+        : await files.collect(_e.sender, account, payload.messages, payload.attachments);
+    if (payload.merge) await confirmMerge(_e.sender, account, messages, true);
     if (account !== bridge.getAuth().uin) throw new Error("账号已切换，请重试。");
     return store.saveTask(account, { ...payload, messages });
 });
@@ -347,12 +365,14 @@ ipcMain.handle("qq_broadcast:deleteTask", async (_e, { taskId }) => {
     return { ok: true };
 });
 
-ipcMain.handle("qq_broadcast:startBroadcast", async (_e, { title, members, rawText, attachments, expectedAccount }) => {
+ipcMain.handle("qq_broadcast:startBroadcast", async (_e, { title, members, rawText, attachments, parts, merge, expectedAccount }) => {
     const account = await requireAccount();
     if (expectedAccount && expectedAccount !== account) throw new Error("登录账号已切换，请重新核对收件人。");
-    const messages = await files.collect(_e.sender, account, rawText?.trim() ? parseMessages(rawText) : [], attachments);
+    const messages = parts ? await files.collectParts(_e.sender, account, parts)
+        : await files.collect(_e.sender, account, rawText?.trim() ? parseMessages(rawText) : [], attachments);
+    if (merge) await confirmMerge(_e.sender, account, messages, false);
     if (account !== bridge.getAuth().uin) throw new Error("账号已切换，请重试。");
-    const run = store.enqueue(account, title || "手动群发", members, messages, null);
+    const run = store.enqueue(account, title || "手动群发", members, messages, null, merge);
     scheduler.scheduleRun(account, run.id);
     return run;
 });

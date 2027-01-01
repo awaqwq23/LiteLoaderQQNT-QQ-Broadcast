@@ -111,3 +111,78 @@ test("picture payload and native forwarding use the selected account, source and
     await assert.rejects(bridge.sendElement("group", "34567", card), /错误码/);
     assert.equal(calls.length, 3);
 });
+
+test("one ordered self upload per merged run, never fan out missing or unrelated receipts", async t => {
+    const { composeCard, sendToSelf } = require("../src/main/compose_card");
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "qq-merge-"));
+    t.after(() => {
+        delete globalThis.IpcInterceptor;
+        delete globalThis.__qqVoiceV1;
+        return fs.rm(dir, { recursive: true, force: true });
+    });
+    const sender = {}, account = "12345", uid = "u_self";
+    const input = path.join(dir, "test.dat");
+    await fs.writeFile(input, "sample");
+    const json = path.join(dir, "draft.json");
+    await fs.writeFile(json, JSON.stringify({ version: 1, merge: true, parts: [
+        "头", { type: "image", path: input }, "尾", { type: "voice", path: input }, { type: "file", path: input },
+    ] }));
+    globalThis.__qqVoiceV1 = { prepare: async () => ({ elementType: 4 }) };
+    const draft = await files.readDraft(json, account, [], []);
+    const grants = draft.attachments.map(f => files.grant(sender, account, f));
+    const parts = draft.order.map(i => typeof i === "string" ? i : grants[i]);
+    const messages = await files.collectParts(sender, account, parts);
+    const storePath = path.join(dir, "store.json");
+    const store = new BroadcastStore(storePath);
+    const members = [{ kind: "friend", peer: "12456" }, { kind: "group", peer: "23456" }];
+    const list = store.saveList(account, "test", members);
+    const now = new Date(2027, 0, 3, 12, 30);
+    store.saveTask(account, { listId: list.id, merge: draft.merge, messages, days: [pyWeekday(now)], clock: "12:30" });
+    const restored = new BroadcastStore(storePath);
+    restored.updateSettings({ minDelaySec: 0, maxDelaySec: 0 });
+    const [run] = restored.collectDueRuns(account, now);
+    assert.equal(run.items.length, 2);
+    const uploaded = [], sent = [];
+    let listener;
+    globalThis.IpcInterceptor = {
+        onIpcSendEvents(event, fn) {
+            assert.equal(event, "nodeIKernelMsgListener/onMsgInfoListUpdate");
+            listener = fn;
+            return () => { listener = null; };
+        },
+    };
+    const auth = { uin: account, uid, nickName: "Test" };
+    const bridge = {
+        probeMainWindowStore: async () => ({ auth }), getAuth: () => auth,
+        textElement: content => ({ elementType: 1, content }),
+        preparePicture: async () => ({ elementType: 2 }),
+        async invokeNt(cmd, [{ peer, msgElements }]) {
+            assert.equal(cmd, "nodeIKernelMsgService/sendMsg");
+            assert.equal(peer.peerUid, uid);
+            uploaded.push(msgElements[0].content || msgElements[0].elementType);
+            const record = { ...peer, senderUid: uid, sendStatus: 2, msgId: String(uploaded.length) };
+            listener(null, null, { payload: { msgList: [
+                { ...record, guildId: "another", msgId: "99" }, record,
+            ] } });
+            return { result: 0 };
+        },
+    };
+    const scheduler = new BroadcastScheduler({
+        store: restored, getActiveAccount: () => account,
+        prepareCard: (r, canSend) => composeCard(bridge, r, canSend),
+        sendMessage: async (kind, peer, m) => { sent.push(m.msgInfos.map(row => row.msgId)); return "mock"; },
+    });
+    await scheduler._deliverRun(account, run.id);
+    assert.deepEqual(uploaded, ["头", 2, "尾", 4, 3]);
+    assert.deepEqual(sent, Array(2).fill(["1", "2", "3", "4", "5"]));
+    assert.equal(listener, null);
+    bridge.invokeNt = async () => ({ result: 0 });
+    await assert.rejects(sendToSelf(bridge, uid, {}, () => true, 5), /超时/);
+    assert.equal(listener, null);
+    bridge.invokeNt = async () => ({ result: 1 });
+    const failed = restored.enqueue(account, "failure", members, messages, null, true);
+    await scheduler._deliverRun(account, failed.id);
+    assert.ok(failed.items.every(i => i.state === "已跳过"));
+    assert.equal(sent.length, 2);
+    assert.equal(listener, null);
+});
